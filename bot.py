@@ -41,6 +41,17 @@ for _noisy in ("httpx", "httpx2", "telegram.ext.Application", "telegram.Bot"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("genie")
 
+# ملف أخطاء بيتزامن مع HF عشان أقدر أراقب من غير ما أفتح الداشبورد
+try:
+    from logging.handlers import RotatingFileHandler
+    _err = RotatingFileHandler(engine.DATA_DIR / "errors.log", maxBytes=200_000,
+                               backupCount=2, encoding="utf-8")
+    _err.setLevel(logging.WARNING)
+    _err.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(_err)
+except Exception:
+    pass
+
 TOKEN = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
 API_KEY = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
 MODEL = (os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
