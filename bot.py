@@ -37,6 +37,8 @@ from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+for _noisy in ("httpx", "httpx2", "telegram.ext.Application", "telegram.Bot"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("genie")
 
 TOKEN = (os.environ.get("TELEGRAM_TOKEN") or "").strip()
@@ -332,11 +334,13 @@ def start_health_server():
 
 def keepalive_loop():
     host = os.environ.get("SPACE_HOST")
-    if not host:
+    base = os.environ.get("RENDER_EXTERNAL_URL") or (f"https://{host}" if host else "")
+    if not base:
         return
+    base = base.rstrip("/") + "/"
     while True:
         try:
-            urllib.request.urlopen(f"https://{host}/", timeout=30).read()
+            urllib.request.urlopen(base, timeout=30).read()
         except Exception:
             pass
         time.sleep(600)
