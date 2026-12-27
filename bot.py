@@ -2171,7 +2171,7 @@ def main():
                          daemon=True).start()
         log.info("media tool worker: %s", _ma["name"])
 
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).updater(None).build()   # مفيش polling خالص — webhook بس
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("tasks", cmd_tasks))
