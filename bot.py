@@ -534,7 +534,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
             with open(res["path"], "rb") as fh:
                 await ctx.bot.send_document(chat_id=msg.chat_id, document=fh, filename="reel.mp4")
             await msg.reply_text(
-                f"الريل جاهز: {res['seconds']} ثانية، ٧٢٠×١٢٨٠، {res["bytes"] // 1024} كيلو، "
+                f"الريل جاهز: {res['seconds']} ثانية، ٧٢٠×١٢٨٠، {res['bytes'] // 1024} كيلو، "
                 f"بصوت الفيديو الأصلي.\n{res['url']}")
         except Exception as e:
             log.warning("reel tool failed: %s", str(e)[:200])
