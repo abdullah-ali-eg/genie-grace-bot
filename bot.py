@@ -746,6 +746,11 @@ def start_health_server():
             qs = urllib.parse.parse_qs(u.query)
             parts = [x for x in path.split("/") if x]
             try:
+                # قفل كل مسارات الغرفة والملفات: توكن في الهيدر أو كوكي من لينك المفتاح
+                if (parts[:2] == ["api", "room"] or parts[:1] in (["file"], ["files"])) and not self._authed():
+                    if parts[:1] == ["api"]:
+                        return self._json(401, {"error": "unauthorized"})
+                    return self._send(401, "unauthorized")
                 if path in ("/", "/healthz"):
                     return self._send(200, "genie grace is awake")
                 if path == "/api/rooms":
