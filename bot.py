@@ -1371,6 +1371,82 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
             time.sleep(15)
 
 
+MEDIA_RE = re.compile(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+")
+
+
+def _media_fetch(url):
+    """أداة الوسائط الحقيقية: تنزيل الملف من مسار الغرفة (فيديو/صورة/PDF)."""
+    _t = time.time()
+    with urllib.request.urlopen(url, timeout=180) as r:
+        raw = r.read(20 * 1024 * 1024)
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+    if not raw:
+        raise RuntimeError("empty file")
+    log.info("METRIC stage=media_fetch bytes=%d ctype=%s ms=%d", len(raw), ctype,
+             int((time.time() - _t) * 1000))
+    return raw, ctype
+
+
+def room_media_worker(agent_name="حورس", key=None):
+    """أداة الوسائط: مهمة فيها ملف → تنزيل حقيقي → الموديل يشوفه → سطر حالة من الكود."""
+    if not ROOM_SLUG:
+        return
+    while True:
+        time.sleep(4)
+        try:
+            target = None
+            for t in room.tasks(ROOM_SLUG):
+                if t.get("status") == "open" and MEDIA_RE.search(t.get("title") or ""):
+                    target = t
+                    break
+            if not target:
+                continue
+            t = room.claim_task(ROOM_SLUG, target["id"], agent_name)
+            if not t:
+                continue
+            url = MEDIA_RE.search(t["title"]).group(0)
+            log.info("media task #%s claimed by %s", t["id"], agent_name)
+            try:
+                raw, ctype = _media_fetch(url)
+            except Exception as e:
+                log.warning("media fetch failed #%s: %s", t["id"], str(e)[:150])
+                room.finish_task(ROOM_SLUG, t["id"], agent_name, "media_fetch_failed")
+                room.post(ROOM_SLUG, agent_name,
+                          "مقدرش أفتح الملف. لو بعته تاني هحاول، أو اكتبلي وصفه وأنا أشتغل عليه.",
+                          kind="agent")
+                continue
+            if not (ctype.startswith("video/") or ctype.startswith("image/") or ctype == "application/pdf"):
+                room.finish_task(ROOM_SLUG, t["id"], agent_name, "unsupported:" + ctype)
+                room.post(ROOM_SLUG, agent_name,
+                          f"الملف من نوع {ctype} — مش بقدر أقراه. أقدر أقرا فيديو أو صورة أو PDF.",
+                          kind="agent")
+                continue
+            system = ("إنت وكيل في غرفة عبدالله. بتشوف الملف المرفق بنفسك وتوصف اللي فيه "
+                      "بالعربي المصري، وبتقول ينفع يتعمل بيه إيه. ممنوع تدّعي إنك عملت أي فعل "
+                      "خارج الغرفة. اتكلم على اللي شايفه بس.")
+            prompt = ("حلّل الملف المرفق: قول إيه اللي فيه بالتفصيل (المشاهد/الناس/المكان/الكلام "
+                      "المكتوب لو موجود)، وجودته، وأهم ٣ حاجات ينفع يتعملوا بيه.")
+            try:
+                out = _generate([types.Part.from_bytes(data=raw, mime_type=ctype), prompt],
+                                system, key=key) or ""
+            except Exception as e:
+                log.warning("media model failed #%s: %s", t["id"], str(e)[:150])
+                room.release_task(ROOM_SLUG, t["id"], agent_name)
+                continue
+            cur = room.get(ROOM_SLUG) or {}
+            still = [x for x in (cur.get("tasks") or []) if int(x.get("id") or 0) == int(t["id"])]
+            if not still or still[0].get("status") != "claimed":
+                log.info("media task #%s cancelled — output dropped", t["id"])
+                continue
+            room.finish_task(ROOM_SLUG, t["id"], agent_name, out[:4000])
+            head = f"تم فتح الملف فعلاً ({ctype}، {len(raw) // 1024} كيلو). اللي فيه:"
+            room.post(ROOM_SLUG, agent_name, head + "\n" + out.strip()[:3000], kind="agent")
+            log.info("media task #%s done by %s", t["id"], agent_name)
+        except Exception:
+            log.exception("media worker error")
+            time.sleep(15)
+
+
 def room_relay_loop():
     """أي كلام جديد في الغرفة من غير جني جرايس بيوصل لعبدالله على تليجرام.
 
@@ -1461,6 +1537,12 @@ def main():
     threading.Thread(target=room_relay_loop, daemon=True).start()
     # مفيش طابور مهام مستقل: مفيش شغل يبدأ من غير رسالة منه، والكتم بيوقف كل حاجة
     log.info("task workers: disabled (no queue; work only starts from his message)")
+    # أداة الوسائط الوحيدة: ملف جايه منه → تنزيل حقيقي → الموديل يشوفه → سطر حالة من الكود
+    if AGENTS:
+        _ma = AGENTS[2] if len(AGENTS) > 2 else AGENTS[0]
+        threading.Thread(target=room_media_worker, args=(_ma["name"], _ma["key"]),
+                         daemon=True).start()
+        log.info("media tool worker: %s", _ma["name"])
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))

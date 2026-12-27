@@ -307,6 +307,27 @@ def add_task(slug, text, by="عبدالله"):
     return task
 
 
+def claim_task(slug, tid, agent):
+    """استلام مهمة محددة بالرقم (ذري) — للملفات اللي بتيجي من رسالته."""
+    try:
+        tid = int(tid)
+    except (TypeError, ValueError):
+        return None
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        for t in r.get("tasks", []):
+            if int(t.get("id") or 0) == tid and t.get("status") == "open":
+                t["status"] = "claimed"
+                t["owner"] = (agent or "").strip()[:40]
+                t["updated"] = _now()
+                _save(data)
+                return dict(t)
+        return None
+
+
 def claim_next(slug, agent, want=None):
     """أول مهمة مفتوحة تناسب الوكيل ده تتقفل عليه (ذري). want: دالة(title)->bool."""
     with _LOCK:
