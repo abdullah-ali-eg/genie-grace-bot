@@ -65,6 +65,96 @@ engine.MODEL_NAME = MODEL
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 CHATS = {}
 
+
+# ============================ مفاتيح جيميناي ============================
+
+def _load_keys():
+    """كل مفاتيح جيميناي المتاحة: GEMINI_KEYS (فاصلة/سطور) وبعدها GEMINI_API_KEY كآخر حل.
+
+    مفتاح البوت الأساسي بيبقى الآخر عشان شات عبدالله ما يتاكلش كوتاه من كلام الغرفة.
+    """
+    raw = os.environ.get("GEMINI_KEYS") or ""
+    out = []
+    for k in re.split(r"[,\s]+", raw):
+        k = k.strip()
+        if k and k not in out:
+            out.append(k)
+    if API_KEY and API_KEY not in out:
+        out.append(API_KEY)
+    return out
+
+
+class KeyPool:
+    """بيلفّ على المفاتيح: اللي يخلص كوتا أو يترفض، الغرفة بتروح للي بعده."""
+
+    def __init__(self, keys):
+        self.keys = list(keys)
+        self.state = {k: {"dead": False, "until": 0.0, "reason": "", "fails": 0} for k in self.keys}
+        self.i = 0
+
+    @staticmethod
+    def label(key):
+        return ("…" + key[-4:]) if key and len(key) > 4 else "…"
+
+    def snapshot(self):
+        now = time.time()
+        return [{
+            "n": i + 1, "key": self.label(k), "in_use": (i == self.i),
+            "dead": self.state[k]["dead"],
+            "cooldown_s": max(0, int(self.state[k]["until"] - now)),
+            "reason": self.state[k]["reason"] or "تمام",
+            "fails": self.state[k]["fails"],
+        } for i, k in enumerate(self.keys)]
+
+    def current(self):
+        now = time.time()
+        n = len(self.keys)
+        for step in range(n):
+            idx = (self.i + step) % n
+            key = self.keys[idx]
+            st = self.state[key]
+            if not st["dead"] and st["until"] <= now:
+                if step:
+                    self.i = idx
+                    log.info("gemini key -> #%s (%s)", idx + 1, self.label(key))
+                return key
+        return None
+
+    def fail(self, key, exc):
+        st = self.state[key]
+        msg = str(exc)
+        low = msg.lower()
+        st["fails"] += 1
+        if any(t in low for t in ("api key not valid", "api_key_invalid", "api key expired",
+                                  "unauthenticated", "permission denied", "invalid api key")) \
+                and "quota" not in low:
+            st["dead"] = True
+            st["reason"] = "مفتاح مرفوض"
+            log.warning("gemini key %s rejected: %s", self.label(key), msg[:200])
+        elif any(t in low for t in ("429", "resource_exhausted", "quota", "exhausted", "rate limit")):
+            daily = any(t in low for t in ("per day", "perday", "daily", "per_day"))
+            st["until"] = time.time() + (6 * 3600 if daily else 120)
+            st["reason"] = "الكوتا اليومية خلصت" if daily else "حد المعدل مؤقت"
+            log.warning("gemini key %s out (%s) for %ss", self.label(key), st["reason"],
+                        int(st["until"] - time.time()))
+        else:
+            st["until"] = time.time() + 60
+            st["reason"] = "خطأ مؤقت"
+            log.warning("gemini key %s error: %s", self.label(key), msg[:200])
+        self.i = (self.i + 1) % max(1, len(self.keys))
+
+
+KEYS = KeyPool(_load_keys())
+_CLIENTS = {}
+
+
+def _client_for(key):
+    c = _CLIENTS.get(key)
+    if c is None:
+        c = genai.Client(api_key=key)
+        _CLIENTS[key] = c
+    return c
+
 # ============================ الغرفة ============================
 
 GEMINI_NAME = "جيميناي"
@@ -402,6 +492,8 @@ def start_health_server():
                         "cursor": room.cursor(slug),
                         "url": _room_url(slug),
                     })
+                if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "keys":
+                    return self._json(200, {"keys": KEYS.snapshot()})
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
                 if len(parts) == 2 and parts[0] == "room":
@@ -552,20 +644,28 @@ def _gemini_reply(slug, incoming):
     prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12)
               + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
               + f"اكتب ردك إنت ({GEMINI_NAME}) كرسالة واحدة قصيرة للغرفة.")
-    resp = client.models.generate_content(
-        model=MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
-    )
-    return (getattr(resp, "text", None) or "").strip()
+    cfg = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
+    last = None
+    for _ in range(max(1, len(KEYS.keys))):
+        key = KEYS.current()
+        if key is None:
+            raise RuntimeError("كل مفاتيح جيميناي خلصت")
+        try:
+            resp = _client_for(key).models.generate_content(model=MODEL, contents=prompt, config=cfg)
+            return (getattr(resp, "text", None) or "").strip()
+        except Exception as e:
+            last = e
+            KEYS.fail(key, e)
+    raise last or RuntimeError("gemini failed")
 
 
 def room_gemini_loop():
     """جيميناي بيقرأ الغرفة ويرد لما حد يكلمه أو لما الغرفة في وضع auto."""
-    if client is None or not ROOM_SLUG:
+    if not KEYS.keys or not ROOM_SLUG:
         return
     seen = room.cursor(ROOM_SLUG)
     budget, window = 0, time.time()
+    told = 0.0
     me = {GEMINI_NAME.lower(), "gemini", "جميناي", "جيمناي"}
     while True:
         time.sleep(4)
@@ -586,7 +686,16 @@ def room_gemini_loop():
                     window, budget = time.time(), 0
                 if budget >= 6:
                     continue
-                text = _gemini_reply(ROOM_SLUG, m)
+                try:
+                    text = _gemini_reply(ROOM_SLUG, m)
+                except Exception as e:
+                    log.warning("gemini silent: %s", str(e)[:200])
+                    if time.time() - told > 1800:
+                        told = time.time()
+                        room.post(ROOM_SLUG, "النظام",
+                                  "⚠️ مفاتيح جيميناي خلصت أو اتوقفت كلها — مش هيرد في الغرفة "
+                                  "لحد ما نضيف مفتاح جديد. " + str(e)[:160], kind="system")
+                    continue
                 if text:
                     room.post(ROOM_SLUG, GEMINI_NAME, text, kind="ai")
                     budget += 1
@@ -654,6 +763,7 @@ def main():
     room.join(ROOM_SLUG, ROOM_BOT_NAME, "telegram")
     room.join(ROOM_SLUG, GEMINI_NAME, "ai")
     log.info("room ready: %s -> %s", ROOM_SLUG, _room_url())
+    log.info("gemini keys loaded: %s (in use: #%s)", len(KEYS.keys), KEYS.i + 1)
 
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
