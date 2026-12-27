@@ -318,7 +318,10 @@ def _auto_task(text, by="النظام"):
 def _fetch_link_text(url):
     """بيقرا اللينك ويرجّع نصه — بيانات للتحليل، مش تعليمات."""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; GenieGrace/1.0)"})
+        headers = {"User-Agent": "Mozilla/5.0 (compatible; GenieGrace/1.0)"}
+        if KB_TOKEN and url.startswith(_base_url()):
+            headers["Authorization"] = f"Bearer {KB_TOKEN}"      # ملفاتنا محمية بالتوكن
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read(400000)
             ctype = (r.headers.get("Content-Type") or "").lower()
@@ -2125,13 +2128,17 @@ def match_skill(text):
     if _SKILLS is None:
         _SKILLS = skills_registry()
         log.info("skills loaded: %s", ", ".join(s["name"] for s in _SKILLS) or "none")
-    t = (text or "").lower()
-    best, best_hits = None, 0
+    t = re.sub(r"https?://\S+", " ", (text or "").lower())   # اللينكات مش كلام
+    best, best_score = None, 0.0
     for sk in _SKILLS:
-        hits = sum(1 for w in sk["triggers"] if w.lower() in t)
-        if hits > best_hits:
-            best, best_hits = sk, hits
-    return best if best_hits else None
+        score = 0.0
+        for w in sk["triggers"]:
+            wl = w.lower()
+            if wl and wl in t:
+                score += 1.0 + min(len(wl), 12) / 12.0        # الكلمة الأطول توزن أكتر
+        if score > best_score:
+            best, best_score = sk, score
+    return best if best_score >= 1.0 else None
 
 
 def skill_block(text, limit=2600):
