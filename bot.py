@@ -333,7 +333,8 @@ def _fetch_link_text(url):
 
 def _room_url(slug=None):
     base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
-    return f"{base}/room/{slug or ROOM_SLUG}"
+    u = f"{base}/room/{slug or ROOM_SLUG}"
+    return f"{u}?k={KB_TOKEN}" if KB_TOKEN else u
 
 
 # ============================ الذاكرة ============================
@@ -647,7 +648,8 @@ def _file_parts(text):
     parts = []
     for m in re.finditer(r"https?://[^\s]+/files/[A-Za-z0-9_\-]+/[^\s]+", text or ""):
         try:
-            with urllib.request.urlopen(m.group(0), timeout=45) as r:
+            _rq = urllib.request.Request(m.group(0), headers={"Authorization": f"Bearer {KB_TOKEN}"} if KB_TOKEN else {})
+            with urllib.request.urlopen(_rq, timeout=45) as r:
                 raw = r.read(18 * 1024 * 1024)
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
             if ctype.startswith("image/") or ctype == "application/pdf":
@@ -715,6 +717,15 @@ def start_health_server():
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
+
+        def _authed(self):
+            """الغرفة والأدوات بتاعتنا بس: توكن في الهيدر أو كوكي من لينك المفتاح."""
+            if not KB_TOKEN:
+                return True
+            h = (self.headers.get("Authorization") or "").strip()
+            if h == f"Bearer {KB_TOKEN}":
+                return True
+            return f"room={KB_TOKEN}" in (self.headers.get("Cookie") or "")
 
         def _json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False),
@@ -799,6 +810,12 @@ def start_health_server():
                     })
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
+                if len(parts) >= 2 and parts[0] == "file" and not self._authed():
+                    return self._send(401, "unauthorized")
+                if len(parts) >= 3 and parts[0] == "files" and not self._authed():
+                    return self._send(401, "unauthorized")
+                if len(parts) >= 3 and parts[0] == "api" and parts[1] == "room" and not self._authed():
+                    return self._json(401, {"error": "unauthorized"})
                 if len(parts) >= 2 and parts[0] == "file":
                     fid = parts[1]
                     try:
@@ -862,7 +879,19 @@ def start_health_server():
                 if len(parts) == 2 and parts[0] == "room":
                     slug = parts[1]
                     if room.get(slug):
-                        return self._send(200, room.page(slug), "text/html; charset=utf-8")
+                        page = room.page(slug)
+                        if KB_TOKEN and (qs.get("k") or [""])[0] == KB_TOKEN:
+                            raw = page.encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.send_header("Set-Cookie",
+                                             f"room={KB_TOKEN}; Path=/; Max-Age=31536000; SameSite=Lax")
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            self.wfile.write(raw)
+                            return
+                        return self._send(200, page, "text/html; charset=utf-8")
                     return self._send(404, "الغرفة مش موجودة")
                 return self._send(404, "not found")
             except Exception:
@@ -878,6 +907,8 @@ def start_health_server():
                 if path == "/api/rooms":
                     r = room.create(body.get("name") or "غرفة جديدة")
                     return self._json(200, {"room": r, "url": _room_url(r["id"])})
+                if len(parts) >= 3 and parts[0] == "api" and parts[1] == "room" and not self._authed():
+                    return self._json(401, {"error": "unauthorized"})
                 if len(parts) >= 3 and parts[0] == "api" and parts[1] == "room":
                     slug = parts[2]
                     if not room.get(slug):
@@ -1293,6 +1324,84 @@ def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
     if parts:
         return _generate(parts + [prompt], system, key=key)
     return _generate(prompt, system, key=key)
+
+
+MEDIA_RE = re.compile(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+")
+
+
+def _media_fetch(url):
+    """أداة الوسائط الحقيقية: تنزيل الملف من مسار الغرفة (فيديو/صورة/PDF)."""
+    _t = time.time()
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {KB_TOKEN}"} if KB_TOKEN else {})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        raw = r.read(20 * 1024 * 1024)
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+    if not raw:
+        raise RuntimeError("empty file")
+    log.info("METRIC stage=media_fetch bytes=%d ctype=%s ms=%d", len(raw), ctype,
+             int((time.time() - _t) * 1000))
+    return raw, ctype
+
+
+def room_media_worker(agent_name="حورس", key=None):
+    """أداة الوسائط: مهمة فيها ملف → تنزيل حقيقي → الموديل يشوفه → سطر حالة من الكود."""
+    if not ROOM_SLUG:
+        return
+    while True:
+        time.sleep(4)
+        try:
+            target = None
+            for t in room.tasks(ROOM_SLUG):
+                if t.get("status") == "open" and MEDIA_RE.search(t.get("title") or ""):
+                    target = t
+                    break
+            if not target:
+                continue
+            t = room.claim_task(ROOM_SLUG, target["id"], agent_name)
+            if not t:
+                continue
+            url = MEDIA_RE.search(t["title"]).group(0)
+            log.info("media task #%s claimed by %s", t["id"], agent_name)
+            try:
+                raw, ctype = _media_fetch(url)
+            except Exception as e:
+                log.warning("media fetch failed #%s: %s", t["id"], str(e)[:150])
+                room.finish_task(ROOM_SLUG, t["id"], agent_name, "media_fetch_failed")
+                room.post(ROOM_SLUG, agent_name,
+                          "مقدرش أفتح الملف. لو بعته تاني هحاول، أو اكتبلي وصفه وأنا أشتغل عليه.",
+                          kind="agent")
+                continue
+            if not (ctype.startswith("video/") or ctype.startswith("image/") or ctype == "application/pdf"):
+                room.finish_task(ROOM_SLUG, t["id"], agent_name, "unsupported:" + ctype)
+                room.post(ROOM_SLUG, agent_name,
+                          f"الملف من نوع {ctype} — مش بقدر أقراه. أقدر أقرا فيديو أو صورة أو PDF.",
+                          kind="agent")
+                continue
+            system = ("إنت وكيل في غرفة عبدالله. بتشوف الملف المرفق بنفسك وتوصف اللي فيه "
+                      "بالعربي المصري، وبتقول ينفع يتعمل بيه إيه. ممنوع تدّعي إنك عملت أي فعل "
+                      "خارج الغرفة. اتكلم على اللي شايفه بس.")
+            prompt = ("حلّل الملف المرفق: قول إيه اللي فيه بالتفصيل (المشاهد/الناس/المكان/الكلام "
+                      "المكتوب لو موجود)، وجودته، وأهم ٣ حاجات ينفع يتعملوا بيه.")
+            try:
+                out = _generate([types.Part.from_bytes(data=raw, mime_type=ctype), prompt],
+                                system, key=key) or ""
+            except Exception as e:
+                log.warning("media model failed #%s: %s", t["id"], str(e)[:150])
+                room.release_task(ROOM_SLUG, t["id"], agent_name)
+                continue
+            cur = room.get(ROOM_SLUG) or {}
+            still = [x for x in (cur.get("tasks") or []) if int(x.get("id") or 0) == int(t["id"])]
+            if not still or still[0].get("status") != "claimed":
+                log.info("media task #%s cancelled — output dropped", t["id"])
+                continue
+            room.finish_task(ROOM_SLUG, t["id"], agent_name, out[:4000])
+            head = f"تم فتح الملف فعلاً ({ctype}، {len(raw) // 1024} كيلو). اللي فيه:"
+            room.post(ROOM_SLUG, agent_name, head + "\n" + out.strip()[:3000], kind="agent")
+            log.info("media task #%s done by %s", t["id"], agent_name)
+        except Exception:
+            log.exception("media worker error")
+            time.sleep(15)
+
 
 
 def room_relay_loop():
