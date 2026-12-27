@@ -740,7 +740,8 @@ def start_health_server():
                         since = 0
                     return self._json(200, {
                         "room": {"id": r["id"], "name": r["name"],
-                                 "auto": bool(r.get("auto")), "seq": r.get("seq", 0)},
+                                 "auto": bool(r.get("auto")), "seq": r.get("seq", 0),
+                                 "relay": room.relay_cursor(slug)},
                         "agents": room.agents(slug),
                         "messages": room.messages(slug, since=since),
                         "cursor": room.cursor(slug),
@@ -1238,10 +1239,13 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
 
 
 def room_relay_loop():
-    """أي كلام جديد في الغرفة من غير جني جرايس بيوصل لعبدالله على تليجرام."""
+    """أي كلام جديد في الغرفة من غير جني جرايس بيوصل لعبدالله على تليجرام.
+
+    المؤشر محفوظ في الغرفة (relay) مش في الذاكرة، عشان إعادة التشغيل
+    ما تعيدش بعت الكلام القديم كله لعبدالله من أول وجديد.
+    """
     if not ROOM_SLUG:
         return
-    relayed = set()
     while True:
         time.sleep(5)
         try:
@@ -1249,17 +1253,27 @@ def room_relay_loop():
             if not owner:
                 continue
             cur = room.cursor(ROOM_SLUG)
-            for m in room.messages(ROOM_SLUG, since=max(0, cur - 25)):
-                mid = m.get("id")
-                if mid in relayed:
+            mark = room.relay_cursor(ROOM_SLUG)
+            if mark <= 0:
+                room.set_relay_cursor(ROOM_SLUG, cur)   # أول تشغيل: ما بنبعتش أرشيف
+                continue
+            if cur <= mark:
+                continue
+            for m in room.messages(ROOM_SLUG, since=mark):
+                mid = m.get("id") or 0
+                if mid <= mark:
                     continue
                 if not m.get("done", True):
                     continue          # لسه بيتكتب
                 if (m.get("agent") or "") in (ROOM_BOT_NAME, "عبدالله"):
-                    relayed.add(mid)
+                    mark = mid
+                    room.set_relay_cursor(ROOM_SLUG, mark)
                     continue
                 if _tg_send(owner, f"🏠 {m['agent']}: {m['text']}"):
-                    relayed.add(mid)
+                    mark = mid
+                    room.set_relay_cursor(ROOM_SLUG, mark)
+                else:
+                    break
         except Exception:
             log.exception("room relay loop error")
             time.sleep(20)

@@ -255,6 +255,29 @@ def set_auto(slug, value):
         return r["auto"]
 
 
+def relay_cursor(slug):
+    """آخر رسالة اتبعتت لعبدالله على تليجرام — محفوظة في الغرفة نفسها مش في الذاكرة."""
+    with _LOCK:
+        r = _load()["rooms"].get(slug)
+        if not r:
+            return 0
+        try:
+            return int(r.get("relay") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+
+def set_relay_cursor(slug, mid):
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        r["relay"] = int(mid or 0)
+        _save(data)
+        return r["relay"]
+
+
 # ============================ المهام ============================
 
 def tasks(slug):
