@@ -849,6 +849,18 @@ def start_health_server():
                     if action == "claim":
                         t = room.claim_next(slug, body.get("agent") or "وكيل")
                         return self._json(200, {"ok": True, "task": t})
+                    if action == "plan":
+                        t = room.set_steps(slug, body.get("id"), body.get("agent") or "وكيل",
+                                           body.get("steps") or [])
+                        if not t:
+                            return self._json(400, {"error": "project not found or steps empty"})
+                        return self._json(200, {"ok": True, "task": t})
+                    if action == "step":
+                        t = room.step_done(slug, body.get("id"), body.get("agent") or "وكيل",
+                                           body.get("n"), body.get("note") or "")
+                        if not t:
+                            return self._json(400, {"error": "project or step not found"})
+                        return self._json(200, {"ok": True, "task": t})
                     if action == "done":
                         t = room.finish_task(slug, body.get("id"), body.get("agent") or "وكيل",
                                              body.get("result") or "")
@@ -1208,8 +1220,39 @@ def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
     return _generate(prompt, system, key=key)
 
 
+def _plan_steps(title, key=None, role_prompt=""):
+    """الوكيل بيقسم المشروع لخطوات تنفيذية بالترتيب."""
+    system = ("إنت وكيل شغال في غرفة وكلاء. بتاخد مشروع كامل وتقسمه خطوات تنفيذية "
+              "مرتبة، وبعدين تنفذها واحدة واحدة.")
+    prompt = (f"المشروع:\n{title}\n\n"
+              "اكتب خطة من ٣ إلى ٥ خطوات بس، كل خطوة في سطر لوحدها، "
+              "كل سطر يبدأ بـ «١) » ورقم الخطوة. من غير أي مقدمة ولا كلام تاني.")
+    out = _generate(prompt, system, key=key) or ""
+    steps = []
+    for ln in out.splitlines():
+        s = re.sub(r"^\s*[-•*]?\s*[\(\[]?\s*[0-9٠-٩]+\s*[\)\.\-:]?\s*", "", ln).strip()
+        if len(s) >= 4:
+            steps.append(s[:300])
+        if len(steps) >= 5:
+            break
+    return steps
+
+
+def _run_step(task, step, prior, key=None):
+    """تنفيذ خطوة واحدة مع الاستعانة بنتايج اللي قبلها."""
+    system = ("إنت وكيل بتنفذ مشروع خطوة بخطوة. نفّذ الخطوة المطلوبة بس، "
+              "واكتب نتيجتها عمليًا ومختصرة بالعربي المصري، من غير مقدمات.")
+    done = "\n".join(f"- خطوة {n}: {r[:300]}" for n, r in prior) or "(لسه مفيش)"
+    prompt = (f"المشروع #{task['id']}: {task['title']}\n\n"
+              f"اللي خلص قبل كده:\n{done}\n\n"
+              f"الخطوة المطلوبة دلوقتي (رقم {step['n']}):\n{step['text']}\n\n"
+              "اكتب نتيجة الخطوة دي بس، ٣ سطور كتير.")
+    prompt += kb_block_for(task["title"] + " " + step["text"])
+    return _generate(prompt, system, key=key) or ""
+
+
 def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
-    """وكيل بيستلم مهمة واحدة في المرة من تخصصه (أو مهمة عامة)، يشتغل عليها بمفتاحه."""
+    """وكيل بيستلم مشروع كامل لوحده: يخطط خطواته، ينفذها بالترتيب، ويسلم النتيجة."""
     if not ROOM_SLUG or (not key and not KEYS.keys):
         return
 
@@ -1219,20 +1262,39 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
             t = room.claim_next(ROOM_SLUG, agent_name)
             if not t:
                 continue
-            log.info("task #%s claimed by %s (key %s)", t["id"], agent_name,
+            log.info("project #%s claimed by %s (key %s)", t["id"], agent_name,
                      KeyPool.label(key) if key else "-")
-            room.post(ROOM_SLUG, agent_name, f"استلمت المهمة #{t['id']} وشغال عليها لوحدي.", kind="agent")
+            room.post(ROOM_SLUG, agent_name,
+                      f"استلمت المشروع #{t['id']} — هخطط خطواته وأنفذها لوحدي.", kind="agent")
             try:
-                text = _gemini_task(ROOM_SLUG, t, agent_name, key=key, role_prompt=role_prompt)
+                steps = t.get("steps") or []
+                if not steps:
+                    steps = _plan_steps(t["title"], key=key, role_prompt=role_prompt)
+                    if not steps:
+                        steps = [t["title"][:300]]
+                    t = room.set_steps(ROOM_SLUG, t["id"], agent_name, steps) or t
+                    steps = t.get("steps") or []
+                plan_txt = "\n".join(f"{s['n']}) {s['text']}" for s in steps)
+                room.post(ROOM_SLUG, agent_name,
+                          f"خطة المشروع #{t['id']} ({len(steps)} خطوات):\n{plan_txt}", kind="agent")
+                prior = []
+                for s in steps:
+                    note = _run_step(t, s, prior, key=key)
+                    room.step_done(ROOM_SLUG, t["id"], agent_name, s["n"], note)
+                    prior.append((s["n"], note))
+                    room.post(ROOM_SLUG, agent_name,
+                              f"خطوة {s['n']}/{len(steps)} خلصت: {note.strip()[:400]}", kind="agent")
+                final = "\n".join(f"{n}) {r.strip()}" for n, r in prior)
             except Exception as e:
                 room.release_task(ROOM_SLUG, t["id"], agent_name)
-                log.warning("task #%s failed by %s: %s", t["id"], agent_name, str(e)[:200])
+                log.warning("project #%s failed by %s: %s", t["id"], agent_name, str(e)[:200])
                 room.post(ROOM_SLUG, agent_name,
-                          f"مقدرتش أخلّص المهمة #{t['id']} — رجعتها للطابور. ({str(e)[:120]})", kind="agent")
+                          f"مقدرتش أخلّص المشروع #{t['id']} — رجعته للطابور. ({str(e)[:120]})", kind="agent")
                 continue
-            room.finish_task(ROOM_SLUG, t["id"], agent_name, text)
-            room.post(ROOM_SLUG, agent_name, f"✅ خلصت المهمة #{t['id']}:\n{text}", kind="agent")
-            log.info("task #%s done by %s", t["id"], agent_name)
+            room.finish_task(ROOM_SLUG, t["id"], agent_name, final)
+            room.post(ROOM_SLUG, agent_name,
+                      f"✅ خلصت المشروع #{t['id']} ({len(prior)} خطوات):\n{final}", kind="agent")
+            log.info("project #%s done by %s in %d steps", t["id"], agent_name, len(prior))
         except Exception:
             log.exception("task worker error")
             time.sleep(15)

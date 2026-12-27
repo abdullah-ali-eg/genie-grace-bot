@@ -353,6 +353,69 @@ def finish_task(slug, tid, agent, result):
         return None
 
 
+# ============================ المشاريع (مشروع بخطوات) ============================
+
+def set_steps(slug, tid, agent, steps):
+    """الوكيل اللي مستلم المشروع بيسجل خطته: خطوات مرقمة بالترتيب."""
+    try:
+        tid = int(tid)
+    except (TypeError, ValueError):
+        return None
+    clean = []
+    for i, s in enumerate(steps or [], 1):
+        txt = (s or "").strip() if isinstance(s, str) else str(s or "").strip()
+        if txt:
+            clean.append({"n": i, "text": txt[:500], "status": "open", "note": None})
+    if not clean:
+        return None
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        for t in r.get("tasks", []):
+            if int(t.get("id") or 0) != tid:
+                continue
+            if t.get("status") not in ("claimed", "open"):
+                return None
+            t["kind"] = "project"
+            t["steps"] = clean
+            t["status"] = "claimed"
+            t["owner"] = t.get("owner") or (agent or "").strip()[:40]
+            t["updated"] = _now()
+            _save(data)
+            return dict(t)
+        return None
+
+
+def step_done(slug, tid, agent, n, note):
+    """خطوة خلصت — بنسجل نتيجتها ونكمل اللي بعدها."""
+    try:
+        tid, n = int(tid), int(n)
+    except (TypeError, ValueError):
+        return None
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        for t in r.get("tasks", []):
+            if int(t.get("id") or 0) != tid:
+                continue
+            if t.get("status") != "claimed":
+                return None
+            if (agent or "").strip() and t.get("owner") and (agent or "").strip() != t["owner"]:
+                return None          # مشروع حد تاني — مفيش تدخل
+            for s in t.get("steps") or []:
+                if int(s.get("n") or 0) == n:
+                    s["status"] = "done"
+                    s["note"] = (note or "")[:2000]
+            t["updated"] = _now()
+            _save(data)
+            return dict(t)
+        return None
+
+
 def release_task(slug, tid, agent):
     with _LOCK:
         data = _load()
@@ -487,7 +550,8 @@ function renderTasks(list){
     const cls = t.status === 'done' ? 'done' : (t.status === 'claimed' ? 'claimed' : 'open');
     const label = t.status === 'done' ? 'خلصت' : (t.status === 'claimed' ? ('شغال عليها ' + (t.owner||'')) : 'مفتوحة');
     return '<div class="task"><span class="st '+cls+'">'+esc(label)+'</span>'+
-           '<span class="tx">#'+t.id+' '+esc((t.title||'').slice(0,160))+'</span></div>';
+           '<span class="tx">#'+t.id+' '+esc((t.title||'').slice(0,160))+
+           ((t.steps||[]).length ? (' · '+(t.steps.filter(s=>s.status==='done').length)+'/'+t.steps.length+' خطوة') : '')+'</span></div>';
   }).join('');
 }
 async function poll(){
