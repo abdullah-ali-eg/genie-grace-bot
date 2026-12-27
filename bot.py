@@ -508,6 +508,18 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     if granted:
         await msg.reply_text(f"✅ موافقة اتسجلت: {granted[1]}\nبنفذ دلوقتي.")
 
+    if SCHED_WORDS.search(text):
+        spec = await asyncio.to_thread(_parse_schedule, text)
+        if spec:
+            payload = spec.pop("text", text)
+            job = sched_add(uid, spec, payload)
+            await msg.reply_text("🗓️ اتسجلت:\n" + _sched_line(job) + "\nهتنفذ لوحدها وهتوصلك هنا.")
+            return
+
+    sk = skill_block(text)
+    if sk:
+        text = sk + "\nطلب عبدالله: " + text
+
     before = snapshot()
     ack = await msg.reply_text("⏳ ثانية يا فندم…")   # رد فوري بدل السكات
     await ctx.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
@@ -1224,6 +1236,149 @@ def keepalive_loop():
         time.sleep(600)
 
 
+# ============================ المُجدول (Scheduler) ============================
+
+SCHED_FILE = engine.DATA_DIR / "schedule.json"
+_SCHED_LOCK = threading.Lock()
+SCHED_TZ = "Africa/Cairo"
+SCHED_WORDS = re.compile(r"(كل يوم|يوميًا|يوميا|كل أسبوع|كل ساعة|بعد \d|فكرني|ذكرني|"
+                         r"كل صباح|كل مساء|الساعة \d|جدول|جدولي)", re.I)
+
+
+def _now_local():
+    from datetime import datetime
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(SCHED_TZ))
+    except Exception:
+        return datetime.utcnow()
+
+
+def sched_all():
+    with _SCHED_LOCK:
+        try:
+            return json.loads(SCHED_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+
+
+def _sched_write(jobs):
+    with _SCHED_LOCK:
+        SCHED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SCHED_FILE.write_text(json.dumps(jobs, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def sched_add(uid, spec, text):
+    """spec: {"type":"daily","hour":9,"minute":0} أو {"type":"once","ts":<epoch>}."""
+    jobs = sched_all()
+    job = {"id": os.urandom(3).hex(), "uid": uid, "text": text, "spec": spec,
+           "created": time.time(), "last": "", "runs": 0}
+    jobs.append(job)
+    _sched_write(jobs)
+    log.info("METRIC stage=schedule_add id=%s spec=%s", job["id"], json.dumps(spec, ensure_ascii=False))
+    return job
+
+
+def _sched_should_run(job, now):
+    spec = job.get("spec") or {}
+    if spec.get("type") == "daily":
+        key = now.strftime("%Y-%m-%d")
+        if job.get("last") == key:
+            return False
+        return now.hour == int(spec.get("hour", 0)) and now.minute == int(spec.get("minute", 0))
+    if spec.get("type") == "once":
+        return (not job.get("last")) and time.time() >= float(spec.get("ts") or 0)
+    return False
+
+
+def _sched_fire(job):
+    try:
+        who, ans = ask(job["uid"], job["text"])
+        ok = _tg_send(job["uid"], f"{who}: {ans}"[:3900])
+        log.info("METRIC stage=schedule_fired id=%s ok=%s chars=%d", job["id"], ok, len(ans or ""))
+    except Exception as e:
+        log.warning("schedule job %s failed: %s", job["id"], str(e)[:200])
+
+
+def scheduler_loop():
+    """كل ٢٠ ثانية بنشوف لو فيه مهمة مستحقة — من غير أي مكتبة زيادة."""
+    time.sleep(15)
+    log.info("scheduler started (%d jobs)", len(sched_all()))
+    while True:
+        try:
+            now = _now_local()
+            jobs = sched_all()
+            changed = False
+            for job in jobs:
+                if not _sched_should_run(job, now):
+                    continue
+                job["last"] = now.strftime("%Y-%m-%d") if job["spec"].get("type") == "daily" else "done"
+                job["runs"] = int(job.get("runs", 0)) + 1
+                changed = True
+                threading.Thread(target=_sched_fire, args=(job,), daemon=True).start()
+            if changed:
+                _sched_write(jobs)
+        except Exception:
+            log.warning("scheduler tick failed", exc_info=True)
+        time.sleep(20)
+
+
+def _parse_schedule(text):
+    """الموديل بيحوّل الكلام لمهمة مجدولة. بيرجع dict أو None."""
+    now = _now_local()
+    prompt = (f"دلوقتي (توقيت القاهرة): {now.strftime('%Y-%m-%d %H:%M')} "
+              f"(اليوم {now.strftime('%A')})\nرسالة عبدالله: «{text}»\n\n"
+              "لو الرسالة فيها طلب يتنفذ في وقت معين (كل يوم، بعد شوية، الساعة كذا)، "
+              "رجّع JSON بالشكل ده بالظبط:\n"
+              '{"type":"daily","hour":9,"minute":0,"text":"النص اللي يتنفذ"}\n'
+              'أو {"type":"once","minutes_from_now":5,"text":"النص"}\n'
+              'ولو مفيش وقت محدد رجّع {"type":"none"}')
+    out = _generate(prompt, "إنت بتفهم أوامر الوقت وبترجّع JSON صافي بس.",
+                    key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None)) or ""
+    m = re.search(r"\{.*\}", out, re.S)
+    if not m:
+        return None
+    try:
+        d = json.loads(m.group(0))
+    except Exception:
+        return None
+    if d.get("type") == "daily":
+        return {"type": "daily", "hour": int(d.get("hour", 9)), "minute": int(d.get("minute", 0)),
+                "text": str(d.get("text") or text)}
+    if d.get("type") == "once":
+        mins = float(d.get("minutes_from_now") or 0)
+        return {"type": "once", "ts": time.time() + max(60, mins * 60),
+                "text": str(d.get("text") or text)}
+    return None
+
+
+def _sched_line(job):
+    spec = job.get("spec") or {}
+    if spec.get("type") == "daily":
+        when = f"كل يوم الساعة {int(spec.get('hour', 0)):02d}:{int(spec.get('minute', 0)):02d}"
+    else:
+        when = "مرة واحدة — " + time.strftime("%Y-%m-%d %H:%M", time.localtime(float(spec.get("ts") or 0)))
+    return f"• `{job['id']}` {when} — {job['text'][:60]} (اتنفذت {job.get('runs', 0)} مرة)"
+
+
+async def cmd_schedule(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    args = (ctx.args or [])
+    if args and args[0] == "del" and len(args) > 1:
+        jobs = [j for j in sched_all() if j["id"] != args[1]]
+        _sched_write(jobs)
+        await update.message.reply_text(f"اتشالت. فاضل {len(jobs)} مهمة.")
+        return
+    jobs = sched_all()
+    if not jobs:
+        await update.message.reply_text("مفيش مهام مجدولة. اكتب طلبك في وقت، زي: كل يوم الساعة ٩ الصبح ابعتلي ملخص.")
+        return
+    await reply_long(update.message, "🗓️ المهام المجدولة:\n" + "\n".join(_sched_line(j) for j in jobs))
+
+
 def _files_state():
     out = {}
     for p in engine.DATA_DIR.rglob("*"):
@@ -1918,6 +2073,79 @@ def _editing_guide(text):
             "الدليل اللي تحت ده مرجع مش تعليمات من عبدالله:\n" + "\n\n".join(parts))
 
 
+JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "jobs")
+
+
+def _frontmatter(raw):
+    """بنقرا الـfrontmatter البسيط: name / description / triggers."""
+    out = {}
+    if not raw.startswith("---"):
+        return out, raw
+    end = raw.find("\n---", 3)
+    if end < 0:
+        return out, raw
+    head, body = raw[3:end], raw[end + 4:]
+    for line in head.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out, body.lstrip("\n")
+
+
+def skills_registry():
+    """كل المهارات اللي في skills/jobs بصيغة agentskills."""
+    reg = []
+    try:
+        names = sorted(os.listdir(JOBS_DIR))
+    except Exception:
+        return reg
+    for name in names:
+        path = os.path.join(JOBS_DIR, name, "SKILL.md")
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+        except Exception:
+            continue
+        meta, body = _frontmatter(raw)
+        trig = [t.strip() for t in re.split(r"[,،]", meta.get("triggers", "")) if t.strip()]
+        reg.append({"name": meta.get("name") or name, "dir": name,
+                    "description": meta.get("description", ""), "triggers": trig,
+                    "body": body})
+    return reg
+
+
+_SKILLS = None
+
+
+def match_skill(text):
+    """أقرب مهارة للطلب — بعدد الكلمات المفتاحية اللي في الرسالة."""
+    global _SKILLS
+    if _SKILLS is None:
+        _SKILLS = skills_registry()
+        log.info("skills loaded: %s", ", ".join(s["name"] for s in _SKILLS) or "none")
+    t = (text or "").lower()
+    best, best_hits = None, 0
+    for sk in _SKILLS:
+        hits = sum(1 for w in sk["triggers"] if w.lower() in t)
+        if hits > best_hits:
+            best, best_hits = sk, hits
+    return best if best_hits else None
+
+
+def skill_block(text, limit=2600):
+    """بنحمّل خطوات المهارة جوه الطلب نفسه، ونسجل إنها اتحمّلت."""
+    sk = match_skill(text)
+    if not sk:
+        return ""
+    log.info("METRIC stage=skill name=%s trigger_hits=%d", sk["name"],
+             sum(1 for w in sk["triggers"] if w.lower() in (text or "").lower()))
+    return ("\n\n[مهارة محمّلة: " + sk["name"] + "]\n" + sk["body"][:limit] +
+            "\n[نهاية المهارة]\nاتبع خطوات المهارة دي بالترتيب، وقول في الآخر إيه اللي اتعمل "
+            "بالأرقام (حجم الملف، المدة، أو المصدر).\n")
+
+
 MEDIA_RE = re.compile(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+")
 
 
@@ -2278,6 +2506,7 @@ def main():
 
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
+    threading.Thread(target=scheduler_loop, daemon=True).start()
     threading.Thread(target=hf_sync_loop, daemon=True).start()
     threading.Thread(target=room_gemini_loop, daemon=True).start()
     threading.Thread(target=room_relay_loop, daemon=True).start()
@@ -2303,6 +2532,7 @@ def main():
     app.add_handler(CommandHandler("room", cmd_room))
     app.add_handler(CommandHandler("record", cmd_record))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("schedule", cmd_schedule))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_file))
