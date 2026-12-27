@@ -278,6 +278,25 @@ def set_relay_cursor(slug, mid):
         return r["relay"]
 
 
+# ============================ آخر رد لكل وكيل ============================
+
+def note_reply(slug, name):
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        r.setdefault("replies", {})[(name or "").strip()[:40]] = _now()
+        _save(data)
+        return True
+
+
+def replies(slug):
+    with _LOCK:
+        r = _load()["rooms"].get(slug)
+        return dict(r.get("replies") or {}) if r else {}
+
+
 # ============================ حقائق الأسعار والباقات ============================
 
 def facts(slug):

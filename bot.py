@@ -410,9 +410,16 @@ def new_files(before):
     return sorted(now - before)
 
 
-def get_chat(uid):
-    if uid not in CHATS:
-        CHATS[uid] = client.chats.create(
+def _chat_key(uid, agent_name=None):
+    return f"{uid}:{agent_name or '-'}"
+
+
+def get_chat(uid, agent_name=None, key=None):
+    """جلسة لكل (مستخدم، وكيل) — كل وكيل بمفتاحه، عشان الاسم اللي بيظهر يكون صحيح."""
+    ck = _chat_key(uid, agent_name)
+    if ck not in CHATS:
+        cl = _client_for(key) if key else client
+        CHATS[ck] = cl.chats.create(
             model=MODEL,
             config=types.GenerateContentConfig(
                 system_instruction=_system_instruction(),
@@ -421,24 +428,37 @@ def get_chat(uid):
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=False),
             ),
         )
-    return CHATS[uid]
+    return CHATS[ck]
 
 
 def reset_chat(uid):
+    for k in [k for k in CHATS if str(k).startswith(f"{uid}:")]:
+        CHATS.pop(k, None)
     CHATS.pop(uid, None)
 
 
 TURNS = {}
 
 
+def _pick_dm_agent(uid):
+    """الرد في الشات بيتوزع على الوكلاء بالدور — كل واحد بمفتاحه واسمه."""
+    if not AGENTS:
+        return ("جني جرايس", None)
+    TURNS[uid] = TURNS.get(uid, 0)
+    a = AGENTS[TURNS[uid] % len(AGENTS)]
+    return (a["name"], a.get("key"))
+
+
 def ask(uid, text):
     # بعد ١٢ تبادل بنبدأ جلسة جديدة — التاريخ الطويل بيبطّأ كل رد، والذاكرة الدائمة بتفضل
     TURNS[uid] = TURNS.get(uid, 0) + 1
+    name, key = _pick_dm_agent(uid)
     if TURNS[uid] > 12:
         reset_chat(uid)
         TURNS[uid] = 1
-    resp = get_chat(uid).send_message(text)
-    return (getattr(resp, "text", None) or "").strip()
+        name, key = _pick_dm_agent(uid)
+    resp = get_chat(uid, name, key).send_message(text)
+    return name, (getattr(resp, "text", None) or "").strip()
 
 
 def transcribe(data: bytes, mime: str) -> str:
@@ -491,7 +511,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     await ctx.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
     t0 = time.time()
     try:
-        answer = await asyncio.wait_for(asyncio.to_thread(ask, uid, text), timeout=45)
+        who, answer = await asyncio.wait_for(asyncio.to_thread(ask, uid, text), timeout=45)
     except asyncio.TimeoutError:
         log.warning("model call timed out after 45s")
         reset_chat(uid)
@@ -505,6 +525,11 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     log.info("reply in %.1fs (%s chars)", time.time() - t0, len(answer or ""))
 
     answer = answer or "…"
+    try:
+        room.note_reply(ROOM_SLUG, who)
+    except Exception:
+        pass
+    answer = f"{who}: {answer}"          # اسم الوكيل اللي رد، ظاهر له على طول
     await ack.edit_text(answer[:3800])
     for i in range(3800, len(answer), 3800):
         await msg.reply_text(answer[i:i + 3800])
@@ -1862,6 +1887,30 @@ async def cmd_record(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("مقدرتش أطلع الريكورد. اكتب الجملة لوحدها بعد الأمر.")
 
 
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """كل الوكلاء ومفتاح كل واحد وحالته وآخر مرة رد."""
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    snap = KEYS.snapshot() if KEYS.keys else []
+    last = room.replies(ROOM_SLUG) if ROOM_SLUG else {}
+    lines = ["👥 الوكلاء:"]
+    for i, a in enumerate(AGENTS):
+        st = snap[i] if i < len(snap) else {}
+        dead = st.get("dead")
+        state = "واقف" if dead else "شغال"
+        if st.get("cooldown_s"):
+            state += f" (استراحة {st['cooldown_s']}ث)"
+        when = last.get(a["name"]) or "لسه ما ردش"
+        lines.append(f"• {a['name']} — مفتاح {KeyPool.label(a['key'])} — {state} — آخر رد: {when}")
+    when = last.get(ROOM_BOT_NAME) or "لسه ما ردش"
+    lines.append(f"• {ROOM_BOT_NAME} — مفتاح البوت (خارج الدوران) — شغال — آخر رد: {when}")
+    lines.append("")
+    lines.append(f"الغرفة: {'مفتوحة' if (room.get(ROOM_SLUG) or {}).get('auto') else 'مكتومة'}")
+    await reply_long(update.message, "\n".join(lines))
+
+
 async def cmd_room(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if not is_allowed(uid):
@@ -1927,6 +1976,7 @@ def main():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("room", cmd_room))
     app.add_handler(CommandHandler("record", cmd_record))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_file))
