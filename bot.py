@@ -149,8 +149,8 @@ class KeyPool:
 
 KEYS = KeyPool(_load_keys())
 
-# الاسم الوحيد اللي بيظهر في الغرفة — الـ٤ عمال اللي تحت بيشتغلوا بالمفاتيح باسمه
-GEMINI_NAME_VISIBLE = "جني المصباح"
+# أسماء وكلاء الغرفة بالترتيب على مفاتيحها — غيّر الأسماء من هنا وبس
+AGENT_NAMES = ["باست", "سخمت", "حورس", "أنوبيس", "جني ٥", "جني ٦"]
 AGENTS = []
 _CLIENTS = {}
 
@@ -164,7 +164,7 @@ def _client_for(key):
 
 # ============================ الغرفة ============================
 
-GEMINI_NAME = "جني المصباح"
+GEMINI_NAME = AGENT_NAMES[0]
 ROOM_BOT_NAME = "جني جرايس"
 ROOM_SLUG = ""
 
@@ -848,7 +848,8 @@ def _tg_send(chat_id, text):
 def build_agents():
     """وكيل لكل مفتاح: كل وكيل مربوط بمفتاحه لوحده، والأسماء من AGENT_NAMES."""
     global AGENTS
-    AGENTS = [{"name": GEMINI_NAME_VISIBLE, "key": k, "worker": i + 1}
+    AGENTS = [{"name": AGENT_NAMES[i] if i < len(AGENT_NAMES) else f"جني {i + 1}",
+               "key": k, "worker": i + 1}
               for i, k in enumerate(KEYS.keys)]
     for a in AGENTS:
         log.info("worker %s -> key %s (%s)", a["worker"], KeyPool.label(a["key"]), a["name"])
@@ -884,7 +885,7 @@ def _gemini_reply(slug, incoming, agent):
     system = (
         f"إنت «{agent['name']}» — وكيل عبدالله في غرفته «{r.get('name', 'الغرفة')}».\n"
         f"الأعضاء في الغرفة: {members}.\n"
-        "إنت شخص واحد اسمه جني المصباح، وبتشتغل بأكتر من عقل في نفس الوقت من غير ما تشرح ده.\n"
+        "في الغرفة أكتر من وكيل شغالين مع بعض بنفس القدرات، كل واحد بمخه؛ متقولش إنك الوحيد.\n"
         "اتكلم مصري بسيط ومباشر، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
         "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
