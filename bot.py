@@ -165,6 +165,23 @@ ROOM_BOT_NAME = "جني جرايس"
 ROOM_SLUG = ""
 
 
+UPLOAD_DIR = engine.DATA_DIR / "uploads"
+
+
+def _base_url():
+    return (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+
+
+def _save_upload(raw, filename, mime):
+    """بيحفظ الملف اللي عبدالله بيبعته ويرجّع (المعرّف، الاسم الآمن، اللينك)."""
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    fid = os.urandom(4).hex()
+    safe = re.sub(r"[^\w.\-\u0600-\u06FF]+", "_", filename or "file")[:80] or "file"
+    (UPLOAD_DIR / f"{fid}_{safe}").write_bytes(raw)
+    url = f"{_base_url()}/files/{fid}/{urllib.parse.quote(safe)}"
+    return fid, safe, url
+
+
 def _room_url(slug=None):
     base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
     return f"{base}/room/{slug or ROOM_SLUG}"
@@ -329,8 +346,14 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (update.effective_message.text or "").strip()
-    if text:
-        await run_prompt(update, ctx, text)
+    if not text:
+        return
+    if is_allowed(update.effective_user.id) and ROOM_SLUG and room.get(ROOM_SLUG):
+        try:
+            room.post(ROOM_SLUG, ROOM_BOT_NAME, "💬 من تليجرام: " + text, kind="telegram")
+        except Exception:
+            log.warning("text to room failed", exc_info=True)
+    await run_prompt(update, ctx, text)
 
 
 async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -354,6 +377,16 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await reply_long(msg, "مش قادر أسمع التسجيل: " + engine._explain_error(e))
         return
     await msg.reply_text(f"🎙️ سمعتك بتقول: {said}")
+    if ROOM_SLUG and room.get(ROOM_SLUG):
+        try:
+            ext = "ogg" if "ogg" in (mime or "") else ("mp3" if "mpeg" in (mime or "") else "m4a")
+            fid, safe, url = await asyncio.to_thread(_save_upload, raw,
+                                                    f"voice_{int(time.time())}.{ext}", mime)
+            room.post(ROOM_SLUG, ROOM_BOT_NAME,
+                      f"🎙️ فويس نوت — التفريغ:\n{said}\n{url}", kind="telegram",
+                      file={"name": safe, "url": url, "mime": mime, "size": len(raw)})
+        except Exception:
+            log.warning("voice to room failed", exc_info=True)
     await run_prompt(update, ctx, "🎙️ " + said)
 
 
@@ -370,6 +403,13 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     tg_file = await ctx.bot.get_file(photo.file_id)
     raw = bytes(await tg_file.download_as_bytearray())
     caption = (msg.caption or "شوف الصورة دي وقوللي رأيك فيها ولو فيها حاجة محتاجة تنفيذ نفذها.").strip()
+    try:
+        fid, safe, url = await asyncio.to_thread(_save_upload, raw, f"photo_{int(time.time())}.jpg",
+                                                "image/jpeg")
+        room.post(ROOM_SLUG, ROOM_BOT_NAME, f"📎 صورة جديدة{' — ' + caption[:200] if msg.caption else ''}\n{url}",
+                  kind="telegram", file={"name": safe, "url": url, "mime": "image/jpeg", "size": len(raw)})
+    except Exception:
+        log.warning("photo to room failed", exc_info=True)
     before = snapshot()
     await ctx.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
@@ -389,6 +429,45 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for path in new_files(before):
         with open(path, "rb") as fh:
             await ctx.bot.send_document(chat_id=msg.chat_id, document=fh, filename=Path(path).name)
+
+
+async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """أي ملف بيتبعت للبوت بيتحفظ، بيتحط في الغرفة بلينك، والوكلاء يقدروا يقرّوه."""
+    msg = update.effective_message
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await msg.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    obj = msg.document or msg.video or msg.audio or (msg.photo[-1] if msg.photo else None)
+    if obj is None:
+        return
+    tg_file = await ctx.bot.get_file(obj.file_id)
+    raw = bytes(await tg_file.download_as_bytearray())
+    name = getattr(obj, "file_name", None) or (
+        f"photo_{int(time.time())}.jpg" if msg.photo else f"file_{int(time.time())}")
+    mime = getattr(obj, "mime_type", None) or (
+        "image/jpeg" if msg.photo else "application/octet-stream")
+    fid, safe, url = await asyncio.to_thread(_save_upload, raw, name, mime)
+    kb = max(1, len(raw) // 1024)
+    line = f"📎 ملف جديد: {safe} ({mime}, {kb}KB)\n{url}"
+    room.post(ROOM_SLUG, ROOM_BOT_NAME, line, kind="telegram",
+              file={"name": safe, "url": url, "mime": mime, "size": len(raw)})
+    await msg.reply_text("📎 استلمت الملف وحطيته في الغرفة:\n" + url)
+
+
+def _file_parts(text):
+    """لو في مهمة فيها لينك ملف من الغرفة، ننزّله ونبعته لجيميناي مع الطلب."""
+    parts = []
+    for m in re.finditer(r"https?://[^\s]+/files/[A-Za-z0-9_\-]+/[^\s]+", text or ""):
+        try:
+            with urllib.request.urlopen(m.group(0), timeout=45) as r:
+                raw = r.read(18 * 1024 * 1024)
+                ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+            if ctype.startswith("image/") or ctype == "application/pdf":
+                parts.append(types.Part.from_bytes(data=raw, mime_type=ctype))
+        except Exception:
+            log.warning("could not fetch room file %s", m.group(0)[:80])
+    return parts
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -501,6 +580,30 @@ def start_health_server():
                     return self._json(200, {"keys": KEYS.snapshot()})
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
+                if len(parts) >= 3 and parts[0] == "files":
+                    fid = parts[1]
+                    hit = None
+                    if UPLOAD_DIR.is_dir():
+                        for f in UPLOAD_DIR.iterdir():
+                            if f.name.startswith(fid + "_"):
+                                hit = f
+                                break
+                    if not hit:
+                        return self._send(404, "file not found")
+                    import mimetypes
+                    ctype = mimetypes.guess_type(hit.name)[0] or "application/octet-stream"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(hit.stat().st_size))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    with open(hit, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    return
                 if len(parts) == 2 and parts[0] == "room":
                     slug = parts[1]
                     if room.get(slug):
@@ -744,6 +847,9 @@ def _gemini_task(slug, task, agent_name):
     )
     prompt = (f"المهمة #{task['id']}:\n{task['title']}\n\n"
               f"سياق آخر الكلام في الغرفة (استخدمه لو مفيد):\n{room.transcript(slug, limit=6)}")
+    parts = _file_parts(task["title"] + "\n" + room.transcript(slug, limit=6))
+    if parts:
+        return _generate(parts + [prompt], system)
     return _generate(prompt, system)
 
 
@@ -856,6 +962,7 @@ def main():
     app.add_handler(CommandHandler("room", cmd_room))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("جني جرايس شغال على موديل %s", MODEL)
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)

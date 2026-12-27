@@ -151,7 +151,7 @@ def join(slug, agent, kind="agent"):
         return {"ok": True, "room": r["id"], "agent": agent}
 
 
-def post(slug, agent, text, to=None, kind="agent"):
+def post(slug, agent, text, to=None, kind="agent", file=None):
     agent = (agent or "").strip()[:40]
     text = (text or "").strip()
     if not agent or not text:
@@ -165,6 +165,8 @@ def post(slug, agent, text, to=None, kind="agent"):
         msg = {"id": r["seq"], "agent": agent, "text": text[:6000], "ts": _now()}
         if to:
             msg["to"] = str(to)[:40]
+        if file:
+            msg["file"] = file
         r["messages"].append(msg)
         if len(r["messages"]) > MAX_MSGS:
             r["messages"] = r["messages"][-MAX_MSGS:]
