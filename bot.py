@@ -267,6 +267,13 @@ def _fetch_remote(fid):
 
 def _auto_task(text, by="النظام"):
     """أي حاجة عبدالله يبعتها بتبقى مهمة على طول، من غير ما يستنى يقول يعملوا إيه."""
+    raw = (text or "")
+    try:
+        if STOP_RE.search(raw):
+            log.info("auto-task skipped: stop/vent message")
+            return None
+    except Exception:
+        pass
     try:
         if ROOM_SLUG and room.get(ROOM_SLUG):
             t = room.add_task(ROOM_SLUG, text, by=by)
@@ -1223,7 +1230,9 @@ def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
 def _plan_steps(title, key=None, role_prompt=""):
     """الوكيل بيقسم المشروع لخطوات تنفيذية بالترتيب."""
     system = ("إنت وكيل شغال في غرفة وكلاء. بتاخد مشروع كامل وتقسمه خطوات تنفيذية "
-              "مرتبة، وبعدين تنفذها واحدة واحدة.")
+              "مرتبة، وبعدين تنفذها واحدة واحدة. "
+              "ممنوع تمامًا تدّعي إنك عملت فعل خارج الغرفة (رفع ملف، إرسال، لينك، حجز) — "
+              "إنت بتكتب كلام وتحليل بس، ولو الخطوة محتاجة تنفيذ حقيقي قول إنها محتاجة تنفيذ.")
     prompt = (f"المشروع:\n{title}\n\n"
               "اكتب خطة من ٣ إلى ٥ خطوات بس، كل خطوة في سطر لوحدها، "
               "كل سطر يبدأ بـ «١) » ورقم الخطوة. من غير أي مقدمة ولا كلام تاني.")
@@ -1241,7 +1250,9 @@ def _plan_steps(title, key=None, role_prompt=""):
 def _run_step(task, step, prior, key=None):
     """تنفيذ خطوة واحدة مع الاستعانة بنتايج اللي قبلها."""
     system = ("إنت وكيل بتنفذ مشروع خطوة بخطوة. نفّذ الخطوة المطلوبة بس، "
-              "واكتب نتيجتها عمليًا ومختصرة بالعربي المصري، من غير مقدمات.")
+              "واكتب نتيجتها عمليًا ومختصرة بالعربي المصري، من غير مقدمات. "
+              "ممنوع تدّعي إنك عملت فعل خارج الغرفة (رفع، إرسال، لينك، حجز) — "
+              "لو الخطوة محتاجة تنفيذ حقيقي اكتب إنها محتاجة تنفيذ من عبدالله.")
     done = "\n".join(f"- خطوة {n}: {r[:300]}" for n, r in prior) or "(لسه مفيش)"
     prompt = (f"المشروع #{task['id']}: {task['title']}\n\n"
               f"اللي خلص قبل كده:\n{done}\n\n"
@@ -1282,8 +1293,6 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
                     note = _run_step(t, s, prior, key=key)
                     room.step_done(ROOM_SLUG, t["id"], agent_name, s["n"], note)
                     prior.append((s["n"], note))
-                    room.post(ROOM_SLUG, agent_name,
-                              f"خطوة {s['n']}/{len(steps)} خلصت: {note.strip()[:400]}", kind="agent")
                 final = "\n".join(f"{n}) {r.strip()}" for n, r in prior)
             except Exception as e:
                 room.release_task(ROOM_SLUG, t["id"], agent_name)
