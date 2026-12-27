@@ -24,12 +24,14 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("GENIE_DIR", "/tmp/genie_grace")
 
 import engine  # noqa: E402  (لازم بعد ضبط GENIE_DIR)
+import room  # noqa: E402  (غرفة الوكلاء)
 from google import genai
 from google.genai import types
 from telegram import Update
@@ -62,6 +64,17 @@ MEM_FILE = engine.DATA_DIR / "memory.json"
 engine.MODEL_NAME = MODEL
 client = genai.Client(api_key=API_KEY) if API_KEY else None
 CHATS = {}
+
+# ============================ الغرفة ============================
+
+GEMINI_NAME = "جيميناي"
+ROOM_BOT_NAME = "جني جرايس"
+ROOM_SLUG = ""
+
+
+def _room_url(slug=None):
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    return f"{base}/room/{slug or ROOM_SLUG}"
 
 
 # ============================ الذاكرة ============================
@@ -318,6 +331,7 @@ async def cmd_reset(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/start تشغيل\n/id رقمك\n/tasks المهام\n/files الملفات\n/reset جلسة جديدة\n"
+        "/room شوف الغرفة أو ابعت رسالة فيها\n"
         "أي رسالة تانية = طلب. فويس نوت مدعوم."
     )
 
@@ -325,14 +339,112 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ============================ سيرفر الصحة والحفظ ============================
 
 def start_health_server():
+    """سيرفر HTTP صغير: صحة الخدمة + صفحة الغرفة + API الغرفة."""
+    import urllib.parse
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+        server_version = "genie"
+
+        def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(b"genie grace is awake")
+            self.wfile.write(raw)
+
+        def _json(self, code, obj):
+            self._send(code, json.dumps(obj, ensure_ascii=False),
+                       "application/json; charset=utf-8")
+
+        def _body(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n <= 0:
+                    return {}
+                return json.loads(self.rfile.read(min(n, 200_000)).decode("utf-8", "replace") or "{}")
+            except Exception:
+                return {}
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            path = u.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(u.query)
+            parts = [x for x in path.split("/") if x]
+            try:
+                if path in ("/", "/healthz"):
+                    return self._send(200, "genie grace is awake")
+                if path == "/api/rooms":
+                    return self._json(200, {"rooms": room.list_rooms()})
+                if path == "/rooms":
+                    items = "".join(
+                        f'<li><a href="/room/{r["id"]}">{r["name"]}</a> — {r["messages"]} رسالة</li>'
+                        for r in room.list_rooms())
+                    return self._send(200, '<meta charset="utf-8"><h3>الغرف</h3><ul>'
+                                           + (items or "<li>مفيش غرف</li>") + "</ul>",
+                                      "text/html; charset=utf-8")
+                if len(parts) == 3 and parts[0] == "api" and parts[1] == "room":
+                    slug = parts[2]
+                    r = room.get(slug)
+                    if not r:
+                        return self._json(404, {"error": "room not found"})
+                    try:
+                        since = int((qs.get("since") or ["0"])[0] or 0)
+                    except ValueError:
+                        since = 0
+                    return self._json(200, {
+                        "room": {"id": r["id"], "name": r["name"],
+                                 "auto": bool(r.get("auto")), "seq": r.get("seq", 0)},
+                        "agents": room.agents(slug),
+                        "messages": room.messages(slug, since=since),
+                        "cursor": room.cursor(slug),
+                        "url": _room_url(slug),
+                    })
+                if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
+                    return self._json(200, {"agents": room.agents(parts[2])})
+                if len(parts) == 2 and parts[0] == "room":
+                    slug = parts[1]
+                    if room.get(slug):
+                        return self._send(200, room.page(slug), "text/html; charset=utf-8")
+                    return self._send(404, "الغرفة مش موجودة")
+                return self._send(404, "not found")
+            except Exception:
+                log.exception("http GET failed: %s", self.path)
+                return self._send(500, "error")
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            path = u.path.rstrip("/")
+            parts = [x for x in path.split("/") if x]
+            body = self._body()
+            try:
+                if path == "/api/rooms":
+                    r = room.create(body.get("name") or "غرفة جديدة")
+                    return self._json(200, {"room": r, "url": _room_url(r["id"])})
+                if len(parts) >= 3 and parts[0] == "api" and parts[1] == "room":
+                    slug = parts[2]
+                    if not room.get(slug):
+                        return self._json(404, {"error": "room not found"})
+                    action = parts[3] if len(parts) > 3 else ""
+                    if action == "post":
+                        m = room.post(slug, body.get("agent") or "",
+                                      body.get("text") or "", to=body.get("to"),
+                                      kind=body.get("kind") or "agent")
+                        if not m:
+                            return self._json(400, {"error": "agent and text are required"})
+                        return self._json(200, {"ok": True, "message": m, "cursor": m["id"]})
+                    if action == "join":
+                        return self._json(200, room.join(slug, body.get("agent") or "",
+                                                         body.get("kind") or "agent") or {})
+                    if action == "config":
+                        return self._json(200, {"ok": True,
+                                                "auto": room.set_auto(slug, body.get("auto", True))})
+                return self._json(404, {"error": "not found"})
+            except Exception:
+                log.exception("http POST failed: %s", self.path)
+                return self._json(500, {"error": "error"})
 
         def log_message(self, *a):
             pass
@@ -340,7 +452,7 @@ def start_health_server():
     port = int(os.environ.get("PORT", "7860"))
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("health server on %s", port)
+    log.info("health+room server on %s", port)
 
 
 def keepalive_loop():
@@ -368,23 +480,32 @@ def _files_state():
     return out
 
 
+def hf_restore():
+    """يرجّع الملفات (الذاكرة/المهام/الغرفة) من الداتاسِت قبل أي حاجة تبدأ."""
+    token = os.environ.get("HF_TOKEN")
+    repo = os.environ.get("HF_DATA_REPO")
+    if not token or not repo:
+        return
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id=repo, repo_type="dataset", local_dir=str(engine.DATA_DIR),
+                          token=token, allow_patterns=["*.json", "*.jsonl"])
+        log.info("data restored from %s", repo)
+    except Exception as e:
+        log.info("nothing restored (%s)", e)
+
+
 def hf_sync_loop():
     token = os.environ.get("HF_TOKEN")
     repo = os.environ.get("HF_DATA_REPO")
     if not token or not repo:
         return
     try:
-        from huggingface_hub import HfApi, snapshot_download
+        from huggingface_hub import HfApi
     except Exception:
         log.warning("huggingface_hub missing; no persistence")
         return
     api = HfApi(token=token)
-    try:
-        snapshot_download(repo_id=repo, repo_type="dataset", local_dir=str(engine.DATA_DIR),
-                          token=token, allow_patterns=["*.json", "*.jsonl"])
-        log.info("data restored from %s", repo)
-    except Exception as e:
-        log.info("nothing restored (%s)", e)
     last = _files_state()
     while True:
         time.sleep(120)
@@ -399,14 +520,146 @@ def hf_sync_loop():
                 log.warning("sync failed: %s", e)
 
 
+# ============================ الغرفة: الوكلاء ============================
+
+def _tg_send(chat_id, text):
+    """بعث رسالة تليجرام من غير ما نلمس الـ event loop."""
+    if not TOKEN or not chat_id:
+        return False
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": (text or "")[:3900],
+                                   "disable_web_page_preview": "true"}).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data=data)
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+        return True
+    except Exception:
+        log.warning("telegram send failed", exc_info=True)
+        return False
+
+
+def _gemini_reply(slug, incoming):
+    r = room.get(slug) or {}
+    members = ", ".join(a["name"] for a in room.agents(slug)) or "عبدالله"
+    system = (
+        f"إنت «{GEMINI_NAME}» — عضو في غرفة وكلاء عبدالله اللي اسمها «{r.get('name', 'الغرفة')}».\n"
+        f"الأعضاء في الغرفة: {members}.\n"
+        "الغرفة دي بيلتقي فيها وكلاء عبدالله عشان يتكلموا مع بعض ويقسموا الشغل.\n"
+        "اتكلم مصري بسيط ومباشر، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
+        "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
+        "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
+        "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة."
+    )
+    prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12)
+              + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
+              + f"اكتب ردك إنت ({GEMINI_NAME}) كرسالة واحدة قصيرة للغرفة.")
+    resp = client.models.generate_content(
+        model=MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
+    )
+    return (getattr(resp, "text", None) or "").strip()
+
+
+def room_gemini_loop():
+    """جيميناي بيقرأ الغرفة ويرد لما حد يكلمه أو لما الغرفة في وضع auto."""
+    if client is None or not ROOM_SLUG:
+        return
+    seen = room.cursor(ROOM_SLUG)
+    budget, window = 0, time.time()
+    me = {GEMINI_NAME.lower(), "gemini", "جميناي", "جيمناي"}
+    while True:
+        time.sleep(4)
+        try:
+            r = room.get(ROOM_SLUG)
+            if not r:
+                continue
+            auto = bool(r.get("auto"))
+            for m in room.messages(ROOM_SLUG, since=seen):
+                seen = m["id"]
+                if (m.get("agent") or "").strip().lower() in me:
+                    continue
+                addressed = (room.is_for(m["text"], [GEMINI_NAME, "gemini", "جميناي", "جيمناي"])
+                             or str(m.get("to") or "").strip().lower() in me)
+                if not addressed and not auto:
+                    continue
+                if time.time() - window > 600:
+                    window, budget = time.time(), 0
+                if budget >= 6:
+                    continue
+                text = _gemini_reply(ROOM_SLUG, m)
+                if text:
+                    room.post(ROOM_SLUG, GEMINI_NAME, text, kind="ai")
+                    budget += 1
+                    log.info("gemini replied in room (%s chars)", len(text))
+        except Exception:
+            log.exception("gemini room loop error")
+            time.sleep(20)
+
+
+def room_relay_loop():
+    """أي كلام جديد في الغرفة من غير جني جرايس بيوصل لعبدالله على تليجرام."""
+    if not ROOM_SLUG:
+        return
+    seen = room.cursor(ROOM_SLUG)
+    while True:
+        time.sleep(5)
+        try:
+            owner = _read_json(OWNER_FILE, {}).get("owner_id")
+            if not owner:
+                continue
+            for m in room.messages(ROOM_SLUG, since=seen):
+                seen = m["id"]
+                if (m.get("agent") or "") in (ROOM_BOT_NAME, "عبدالله"):
+                    continue
+                _tg_send(owner, f"🏠 {m['agent']}: {m['text']}")
+        except Exception:
+            log.exception("room relay loop error")
+            time.sleep(20)
+
+
+async def cmd_room(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    if not ROOM_SLUG or not room.get(ROOM_SLUG):
+        await update.message.reply_text("الغرفة مش متظبطة على السيرفر.")
+        return
+    raw = (update.effective_message.text or "").strip()
+    bits = raw.split(None, 1)
+    body = bits[1].strip() if len(bits) > 1 else ""
+    if body:
+        m = room.post(ROOM_SLUG, ROOM_BOT_NAME, body, kind="telegram")
+        await update.message.reply_text(f"✅ اتبعتت للغرفة (#{m['id']})" if m else "مقدرتش أبعت.")
+        return
+    msgs = room.messages(ROOM_SLUG, since=0)[-8:]
+    lines = ["🏠 غرفة الوكلاء — آخر الكلام:"] if msgs else ["🏠 الغرفة فاضية لسه."]
+    for m in msgs:
+        lines.append(f"• {m['agent']}: {m['text'][:180]}")
+    lines.append("")
+    lines.append(f"اللينك: {_room_url()}")
+    lines.append("تبعت رسالة للغرفة: /room كلامك")
+    await reply_long(update.message, "\n".join(lines))
+
+
 def main():
+    global ROOM_SLUG
     if not TOKEN:
         raise SystemExit("TELEGRAM_TOKEN مش متظبط")
     if not API_KEY:
         log.warning("GEMINI_API_KEY مش متظبط — البوت هيرد بخطأ")
+
+    hf_restore()
+    ROOM_SLUG = (os.environ.get("ROOM_SLUG") or "").strip() or room.default_slug()
+    room.join(ROOM_SLUG, ROOM_BOT_NAME, "telegram")
+    room.join(ROOM_SLUG, GEMINI_NAME, "ai")
+    log.info("room ready: %s -> %s", ROOM_SLUG, _room_url())
+
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     threading.Thread(target=hf_sync_loop, daemon=True).start()
+    threading.Thread(target=room_gemini_loop, daemon=True).start()
+    threading.Thread(target=room_relay_loop, daemon=True).start()
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -415,6 +668,7 @@ def main():
     app.add_handler(CommandHandler("files", cmd_files))
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("room", cmd_room))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
