@@ -705,6 +705,10 @@ def room_gemini_loop():
                 seen = m["id"]
                 if (m.get("agent") or "").strip().lower() in me:
                     continue
+                if (m.get("agent") or "") == "النظام":
+                    continue
+                if (m.get("text") or "").startswith(("✅ خلصت المهمة", "استلمت المهمة", "📋 مهمة جديدة")):
+                    continue   # كلام إداري عن المهام — مش محتاج رد في الشات
                 addressed = (room.is_for(m["text"], [GEMINI_NAME, "gemini", "جميناي", "جيمناي"])
                              or str(m.get("to") or "").strip().lower() in me)
                 if not addressed and not auto:
