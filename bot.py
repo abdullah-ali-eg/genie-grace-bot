@@ -534,7 +534,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
             with open(res["path"], "rb") as fh:
                 await ctx.bot.send_document(chat_id=msg.chat_id, document=fh, filename="reel.mp4")
             await msg.reply_text(
-                f"الريل جاهز: {res['seconds']} ثانية، ١٠٨٠×١٩٢٠، {res['bytes'] // 1024} كيلو، "
+                f"الريل جاهز: {res['seconds']} ثانية، ٧٢٠×١٢٨٠، {res["bytes"] // 1024} كيلو، "
                 f"بصوت الفيديو الأصلي.\n{res['url']}")
         except Exception as e:
             log.warning("reel tool failed: %s", str(e)[:200])
@@ -2083,11 +2083,12 @@ def tool_make_reel(url: str, seconds: int = 15, start: float = 0.0, vertical: bo
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(raw)
     out = UPLOAD_DIR / f"{os.urandom(4).hex()}_reel.mp4"
-    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    vf = ("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
           if vertical else "scale=-2:1280")
+    # إعدادات خفيفة: الخطة المجانية ٥١٢ ميجا ونواة واحدة — ١٠٨٠p كان بيقتل العملية
     _run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", str(src),
-          "-t", str(int(seconds)), "-vf", vf, "-c:v", "libx264", "-crf", "20",
-          "-preset", "veryfast", "-c:a", "aac", "-b:a", "128k", str(out)])
+          "-t", str(int(seconds)), "-vf", vf, "-c:v", "libx264", "-crf", "24",
+          "-preset", "ultrafast", "-threads", "1", "-c:a", "aac", "-b:a", "96k", str(out)])
     data = out.read_bytes()
     log.info("METRIC stage=reel bytes=%d seconds=%s start=%s path=%s", len(data), seconds, start, out.name)
     return {"url": _save_out(data, "reel.mp4"), "path": str(out), "bytes": len(data),
