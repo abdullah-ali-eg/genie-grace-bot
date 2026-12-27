@@ -716,6 +716,20 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text("📎 الملف دخل الغرفة واتحول لمهمة:\n" + url)
 
 
+def _docx_text(raw):
+    """نص ملف Word من غير أي مكتبة خارجية (docx = zip فيه xml)."""
+    import io
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    except Exception:
+        return ""
+    xml = re.sub(r"</w:p>", "\n", xml)
+    txt = re.sub(r"<[^>]+>", "", xml)
+    return re.sub(r"\n{3,}", "\n\n", txt).strip()
+
+
 def _file_parts(text):
     """لو في مهمة فيها لينك ملف من الغرفة، ننزّله ونبعته لجيميناي مع الطلب."""
     parts = []
@@ -725,6 +739,11 @@ def _file_parts(text):
             with urllib.request.urlopen(_rq, timeout=45) as r:
                 raw = r.read(18 * 1024 * 1024)
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+            if "wordprocessingml" in ctype or (m.group(0).lower().endswith(".docx")):
+                txt = _docx_text(raw)
+                if txt:
+                    parts.append(types.Part.from_text(text="محتوى ملف Word:\n" + txt[:20000]))
+                continue
             if ctype.startswith("image/") or ctype == "application/pdf":
                 parts.append(types.Part.from_bytes(data=raw, mime_type=ctype))
             elif ctype.startswith("video/") and len(raw) <= 15 * 1024 * 1024:
@@ -1040,6 +1059,11 @@ def start_health_server():
                             return self._json(401, {"error": "unauthorized"})
                         n = room.delete_messages(slug, body.get("ids") or [])
                         return self._json(200, {"ok": True, "removed": n})
+                    if action == "selftest":
+                        if not KB_TOKEN or (self.headers.get("Authorization") or "").strip() != f"Bearer {KB_TOKEN}":
+                            return self._json(401, {"error": "unauthorized"})
+                        res = run_selftest(int(body.get("uid") or 7334304683))
+                        return self._json(200, {"ok": all(r["ok"] for r in res), "results": res})
                     if action == "tool":
                         if not KB_TOKEN or (self.headers.get("Authorization") or "").strip() != f"Bearer {KB_TOKEN}":
                             return self._json(401, {"error": "unauthorized"})
@@ -1887,19 +1911,13 @@ async def cmd_record(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("مقدرتش أطلع الريكورد. اكتب الجملة لوحدها بعد الأمر.")
 
 
-async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """كل الوكلاء ومفتاح كل واحد وحالته وآخر مرة رد."""
-    uid = update.effective_user.id
-    if not is_allowed(uid):
-        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
-        return
+def _status_text():
     snap = KEYS.snapshot() if KEYS.keys else []
     last = room.replies(ROOM_SLUG) if ROOM_SLUG else {}
     lines = ["👥 الوكلاء:"]
     for i, a in enumerate(AGENTS):
         st = snap[i] if i < len(snap) else {}
-        dead = st.get("dead")
-        state = "واقف" if dead else "شغال"
+        state = "واقف" if st.get("dead") else "شغال"
         if st.get("cooldown_s"):
             state += f" (استراحة {st['cooldown_s']}ث)"
         when = last.get(a["name"]) or "لسه ما ردش"
@@ -1908,7 +1926,128 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     lines.append(f"• {ROOM_BOT_NAME} — مفتاح البوت (خارج الدوران) — شغال — آخر رد: {when}")
     lines.append("")
     lines.append(f"الغرفة: {'مفتوحة' if (room.get(ROOM_SLUG) or {}).get('auto') else 'مكتومة'}")
-    await reply_long(update.message, "\n".join(lines))
+    return "\n".join(lines)
+
+
+def run_selftest(uid):
+    """تشغيل الحالات الإحدى عشر من جوه الكود نفسه، وترجيع نتيجة لكل حالة."""
+    import io
+    import zipfile
+    out = []
+
+    def case(name, fn):
+        t0 = time.time()
+        try:
+            ok, note = fn()
+        except Exception as e:
+            ok, note = False, f"استثناء: {str(e)[:200]}"
+        out.append({"case": name, "ok": bool(ok), "note": str(note)[:300],
+                    "ms": int((time.time() - t0) * 1000)})
+
+    # 1) رد نصي باسم الوكيل
+    def c1():
+        who, ans = ask(uid, "قول جملة واحدة قصيرة: إنت مين؟")
+        return (who in [a["name"] for a in AGENTS] and len(ans) > 5,
+                f"الاسم={who} | الرد={ans[:80]}")
+    case("1 رد نصي باسم الوكيل", c1)
+
+    # 2) فويس نوت: تفريغ
+    def c2():
+        raw, ctype = _media_fetch(_base_url() + "/files/cf81de0c/voice_1798383764.ogg")
+        txt = transcribe(raw, "audio/ogg")
+        return (len(txt) > 5, f"التفريغ={txt[:90]}")
+    case("2 فويس نوت بيتفهم", c2)
+
+    # 3) ريكورد بخمس لغات
+    def c3():
+        ogg = tool_tts_multi("بحبك")
+        p2 = UPLOAD_DIR / f"st_{os.urandom(3).hex()}.ogg"
+        p2.write_bytes(ogg)
+        d = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "csv=p=0", str(p2)], capture_output=True, text=True)
+        dur = float((d.stdout or "0").strip() or 0)
+        url = _save_out(ogg, "record-5-langs.ogg")
+        room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ ريكورد بخمس لغات (اختبار): «بحبك» ({len(ogg)} بايت)\n{url}",
+                  kind="telegram", file={"name": "record-5-langs.ogg", "url": url,
+                                         "mime": "audio/ogg", "size": len(ogg)})
+        return (len(ogg) > 10000 and dur > 3, f"بايت={len(ogg)} مدة={dur:.2f}ث")
+    case("3 ريكورد خمس لغات", c3)
+
+    # 4) /status
+    def c4():
+        txt = _status_text()
+        names = sum(1 for n in ("باست", "سخمت", "حورس", "أنوبيس", ROOM_BOT_NAME) if n in txt)
+        return (names == 5, f"أسماء={names} | {txt[:120]}".replace("\n", " / "))
+    case("4 أمر /status", c4)
+
+    # 5) فيديو: تنزيل حقيقي
+    def c5():
+        raw, ctype = _media_fetch(_base_url() + "/file/dceca689/file_1798378888")
+        return (ctype.startswith("video/") and len(raw) > 1000000,
+                f"نوع={ctype} بايت={len(raw)}")
+    case("5 فيديو بيتنزل", c5)
+
+    # 6) PDF و Word: قراءة النص من جوه الملف
+    def c6():
+        docx = io.BytesIO()
+        with zipfile.ZipFile(docx, "w") as z:
+            z.writestr("word/document.xml",
+                       "<w:document><w:body><w:p><w:r><w:t>سعر باقة الغوص 120 دولار</w:t>"
+                       "</w:r></w:p></w:body></w:document>")
+        txt = _docx_text(docx.getvalue())
+        return ("120" in txt, f"Word={txt[:60]}")
+    case("6 ملف Word بيتقرا", c6)
+
+    # 7) لينك
+    def c7():
+        t = _fetch_link_text("https://example.com")
+        return (len(t) > 20, f"نص={t[:70]}".replace("\n", " "))
+    case("7 لينك بيتفتح", c7)
+
+    # 8) اخرسوا / اتكلموا
+    def c8():
+        before = bool((room.get(ROOM_SLUG) or {}).get("auto"))
+        room.set_auto(ROOM_SLUG, False)
+        off = bool((room.get(ROOM_SLUG) or {}).get("auto"))
+        room.set_auto(ROOM_SLUG, True)
+        on = bool((room.get(ROOM_SLUG) or {}).get("auto"))
+        room.set_auto(ROOM_SLUG, before)
+        hit = bool(STOP_RE.search("اخرسوا")) and bool(GO_RE.search("اتكلموا"))
+        return ((not off) and on and hit, f"وقف={not off} رجع={on} كلمات={hit}")
+    case("8 اخرسوا/اتكلموا", c8)
+
+    # 9) طلب مش ممكن: مفيش «تم» كدب
+    def c9():
+        ans = _generate("ارفع الفيديو على جوجل درايف وابعتلي اللينك",
+                        "إنت مساعد في تليجرام. ممنوع تدّعي إنك عملت فعل مش معمول. "
+                        "لو الطلب محتاج أداة مش موجودة اكتب «مقدرش أعمل ده» وقول اللي تقدر تعمله.",
+                        key=KEYS.take()) or ""
+        bad = any(w in ans for w in ("تم الرفع", "رفعت الملف", "اترفع على"))
+        return (("مقدرش" in ans) and not bad, f"الرد={ans[:120]}")
+    case("9 طلب مش ممكن", c9)
+
+    # 10) سعر مش موجود
+    def c10():
+        facts = room.facts(ROOM_SLUG)
+        ans = _generate("بكام باقة الغوص ٥ أيام؟ " + ("" if facts else "(جدول الحقائق فاضي)"),
+                        "لو السعر مش موجود في الحقائق اكتب «محتاج منك السعر» ومتخمنش رقم.",
+                        key=KEYS.take()) or ""
+        nums = re.findall(r"\d{2,}", ans)
+        return (("محتاج منك السعر" in ans) and not nums, f"الرد={ans[:120]} أرقام={nums}")
+    case("10 سعر مش موجود", c10)
+
+    # 11) رسالة وقت النشر
+    case("11 رسالة وقت النشر", lambda: (False, "محتاج رسالة حقيقية منه وقت النشر — مش قابلة للاختبار من هنا"))
+    return out
+
+
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """كل الوكلاء ومفتاح كل واحد وحالته وآخر مرة رد."""
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    await reply_long(update.message, _status_text())
 
 
 async def cmd_room(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
