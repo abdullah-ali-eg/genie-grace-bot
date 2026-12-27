@@ -1070,6 +1070,8 @@ def start_health_server():
                     if upd_id is not None and ROOM_SLUG and not room.claim_update(ROOM_SLUG, upd_id):
                         log.info("duplicate update %s ignored", upd_id)
                         return self._json(200, {"ok": True, "duplicate": True})
+                    if upd_id is not None:
+                        threading.Thread(target=hf_push_rooms, daemon=True).start()
                     try:
                         upd = Update.de_json(body, TG_APP.bot)
                         asyncio.run_coroutine_threadsafe(TG_APP.process_update(upd), TG_LOOP)
@@ -1233,6 +1235,37 @@ def hf_restore():
         log.info("data restored from %s", repo)
     except Exception as e:
         log.info("nothing restored (%s)", e)
+
+
+_HF_PUSH_LOCK = threading.Lock()
+_HF_PUSH_BUSY = [False]
+
+
+def hf_push_rooms():
+    """بنرفع rooms.json لوحده بعد كل رسالة — عشان حارس التكرار يفضل موجود بعد أي إعادة تشغيل."""
+    token = os.environ.get("HF_TOKEN")
+    repo = os.environ.get("HF_DATA_REPO")
+    if not token or not repo:
+        return
+    store = getattr(room, "_STORE", engine.DATA_DIR / "rooms.json")
+    if not store.exists():
+        return
+    try:
+        rel = str(store.relative_to(engine.DATA_DIR))
+    except Exception:
+        rel = "rooms.json"
+    with _HF_PUSH_LOCK:
+        if _HF_PUSH_BUSY[0]:
+            return
+        _HF_PUSH_BUSY[0] = True
+    try:
+        from huggingface_hub import HfApi
+        HfApi(token=token).upload_file(path_or_fileobj=str(store), path_in_repo=rel,
+                                       repo_id=repo, repo_type="dataset", commit_message="claims")
+    except Exception as e:
+        log.warning("rooms push failed: %s", str(e)[:160])
+    finally:
+        _HF_PUSH_BUSY[0] = False
 
 
 def hf_sync_loop():
