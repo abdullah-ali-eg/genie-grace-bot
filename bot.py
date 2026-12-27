@@ -1419,9 +1419,8 @@ def _save_out(data, name):
     return f"{_base_url()}/files/{fid}/{urllib.parse.quote(name)}"
 
 
-def tool_tts(text, voice="Aoede"):
-    """كلام بصوت حقيقي من Gemini TTS -> ogg opus (فويس نوت)."""
-    key = KEYS.take() or (KEYS.keys[0] if KEYS.keys else None)
+def _tts_pcm(text, key, voice="Aoede"):
+    """بنطلب الصوت من Gemini TTS وبنرجع البايتات، مع خطأ واضح لو مفيش صوت."""
     cfg = {"responseModalities": ["AUDIO"],
            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}
     body = {"contents": [{"parts": [{"text": text}]}], "generationConfig": cfg}
@@ -1432,8 +1431,38 @@ def tool_tts(text, voice="Aoede"):
                                                  "x-goog-api-key": key or ""})
     with urllib.request.urlopen(req, timeout=120) as r:
         d = json.loads(r.read())
-    part = d["candidates"][0]["content"]["parts"][0]
-    pcm = base64.b64decode(part["inlineData"]["data"])
+    cand = (d.get("candidates") or [{}])[0]
+    part = ((cand.get("content") or {}).get("parts") or [{}])[0]
+    inline = part.get("inlineData") or part.get("inline_data") or {}
+    if not inline.get("data"):
+        reason = cand.get("finishReason") or (d.get("promptFeedback") or {}).get("blockReason")
+        raise RuntimeError(f"tts returned no audio (finishReason={reason})")
+    return base64.b64decode(inline["data"])
+
+
+def tool_tts(text, voice="Aoede"):
+    """كلام بصوت حقيقي من Gemini TTS -> ogg opus (فويس نوت)."""
+    key = KEYS.take() or (KEYS.keys[0] if KEYS.keys else None)
+    text = (text or "").strip()
+    if not text:
+        raise RuntimeError("tts: النص فاضي")
+    if len(text) > 700:
+        cut = text[:700]
+        for sep in (".", "؟", "!", "،", " "):
+            i = cut.rfind(sep)
+            if i > 300:
+                cut = cut[:i + 1]
+                break
+        text = cut.strip()
+    try:
+        pcm = _tts_pcm(text, key, voice)
+    except Exception as e:
+        # محاولة تانية بنص أقصر — الردود الطويلة أحياناً بترجع من غير صوت
+        short = " ".join(text.split()[:35]) or text
+        if short == text:
+            raise
+        log.warning("tts retry with shorter text after: %s", str(e)[:120])
+        pcm = _tts_pcm(short, key, voice)
     src = UPLOAD_DIR / f"tts_{os.urandom(3).hex()}.pcm"
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(pcm)
