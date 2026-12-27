@@ -1804,8 +1804,21 @@ REQ_WORDS = re.compile(
     r"عايزك تقولي|قوليلي|قولي|قول|وابعتيلي|ابعتيلي|ابعتلي|ادد تاسك|نفذ|من فضلك)", re.I)
 
 
+SING_WORDS_RE = re.compile(r"^\s*(غني|غنّي|اغني|أغني|غنى|غنيلنا|غنيلي)\s+|\s+(غني|غنّي|اغني|أغني|غنى)\s*$", re.I)
+
+
 def _say_text(text):
     """الجملة اللي تتقال في الريكورد — الموديل يستخرجها، ولو فشل نشيل كلام الطلب."""
+    line = _say_text_raw(text)
+    for _ in range(2):
+        cleaned = SING_WORDS_RE.sub(" ", line or "").strip(" .،:!-")
+        if cleaned == (line or "").strip(" .،:!-") or not cleaned:
+            break
+        line = cleaned
+    return line
+
+
+def _say_text_raw(text):
     raw = (text or "").strip()
     q = re.search(r"[«\"]([^»\"]{2,200})[»\"]", raw)
     if q:
@@ -2232,6 +2245,9 @@ def main():
         log.info("media tool worker: %s", _ma["name"])
 
     app = Application.builder().token(TOKEN).updater(None).build()   # مفيش polling خالص — webhook بس
+    async def _on_error(update, ctx):
+        log.warning("handler error: %s", str(ctx.error)[:200])
+    app.add_error_handler(_on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("tasks", cmd_tasks))
