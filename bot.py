@@ -519,10 +519,10 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
             await msg.reply_text("🗓️ اتسجلت:\n" + _sched_line(job) + "\nهتنفذ لوحدها وهتوصلك هنا.")
             return
 
-    _sk_name = None
+    _sk = match_skill(text)
+    _sk_name = _sk["name"] if _sk else None
     sk = skill_block(text)
     if sk:
-        _sk_name = (re.search(r"\[مهارة محمّلة: ([^\]]+)\]", sk) or [None, None])[1]
         text = sk + "\nطلب عبدالله: " + text
 
     # مسار حتمي: لو الطلب ريل وفيه لينك فيديو، الكود نفسه بينفذ الأداة (مش الموديل)
