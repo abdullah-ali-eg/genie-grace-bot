@@ -970,7 +970,8 @@ def _reply_prompt(slug, incoming, agent):
         "في الغرفة أكتر من وكيل شغالين مع بعض بنفس القدرات، كل واحد بمخه؛ متقولش إنك الوحيد.\n"
         "اتكلم عربي مصري بس، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
         "ممنوع أي كلمة إنجليزية إلا لو اسم علم أو براند.\n"
-        "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
+        "لو الرسالة من عبدالله: رد عليه هو، مش على الوكلاء التانيين.\n"
+        "متتكلمش مع وكيل تاني في الغرفة ولا ترد على سلام أو كلمة واحدة.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
         "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة."
     )
@@ -1105,7 +1106,7 @@ def room_gemini_loop():
                                   kind="system")
                     continue
                 if _is_dup(agent["name"], buf, recent_replies):
-                    room.edit_message(ROOM_SLUG, ph["id"], "…", final=True)
+                    room.delete_messages(ROOM_SLUG, [ph["id"]])   # رد مكرر — بنشيله خالص
                     log.info("dropped duplicate reply from %s", agent["name"])
                     continue
                 recent_replies[agent["name"]] = (time.time(), buf)
