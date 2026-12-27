@@ -575,6 +575,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("مقدرتش أطلع الريكورد بخمس لغات دلوقتي.")
             return
     if TTS_RE.search(text) or SING_RE.search(text):
+        if not _say_text(text).strip():
+            await update.message.reply_text("أقول إيه بالظبط؟ اكتبلي الجملة وأنا أبعتهالك بصوت.")
+            return
         try:
             ok, n, line = await asyncio.to_thread(_tts_send, text, update.effective_user.id)
             room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ ريكورد بصوتي: «{line}»", kind="telegram")
@@ -583,7 +586,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         except Exception as e:
             log.warning("tts failed: %s", str(e)[:200])
-            await update.message.reply_text("مقدرتش أطلع الصوت دلوقتي، هجرب تاني.")
+            if "400" in str(e):
+                await update.message.reply_text("الجملة دي مش هينفع أسجلها. اكتبلي جملة تانية.")
+            else:
+                await update.message.reply_text("مقدرتش أطلع الصوت دلوقتي، هجرب تاني.")
             return
     await run_prompt(update, ctx, text)
 
@@ -1822,14 +1828,22 @@ REQ_WORDS = re.compile(
 SING_WORDS_RE = re.compile(r"^\s*(غني|غنّي|اغني|أغني|غنى|غنيلنا|غنيلي)\s+|\s+(غني|غنّي|اغني|أغني|غنى)\s*$", re.I)
 
 
+VOICE_CMD_RE = re.compile(
+    r"^\s*(بصوتك|بصوت|صوتك|صوتها|قولها|قوليها|قولها لي|قوليلي|قولي|سمعني|سمّعني|"
+    r"ريكورد|تسجيل|سجلي|سجل لي|اعملي|اعمل لي)\s+"
+    r"|\s+(بصوتك|بصوت|صوتك|صوتها|قولها|قوليها|قوليلي|سمعني|سمّعني)\s*$", re.I)
+
+
 def _say_text(text):
     """الجملة اللي تتقال في الريكورد — الموديل يستخرجها، ولو فشل نشيل كلام الطلب."""
     line = _say_text_raw(text)
-    for _ in range(2):
-        cleaned = SING_WORDS_RE.sub(" ", line or "").strip(" .،:!-")
+    for _ in range(3):
+        cleaned = SING_WORDS_RE.sub(" ", line or "")
+        cleaned = VOICE_CMD_RE.sub(" ", cleaned).strip(" .،:!-")
         if cleaned == (line or "").strip(" .،:!-") or not cleaned:
             break
         line = cleaned
+    line = (line or "").strip(" .،:!-")
     return line
 
 
