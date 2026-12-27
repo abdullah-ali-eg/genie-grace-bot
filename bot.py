@@ -2046,6 +2046,39 @@ def _say_text_raw(text):
     return t or raw
 
 
+def tool_make_reel(url: str, seconds: int = 15, start: float = 0.0, vertical: bool = True) -> dict:
+    """يقص فيديو من لينك الغرفة ويطلع ريل جاهز (٩:١٦، صوت الفيديو الأصلي).
+
+    Args:
+        url: لينك الفيديو في الغرفة (https://.../file/...).
+        seconds: طول الريل بالثواني (١٥ للريل الإعلاني).
+        start: من الثانية كام يبدأ القص.
+        vertical: يطلع ١٠٨٠×١٩٢٠ لو True.
+
+    Returns:
+        dict فيه لينك الريل وحجمه ومدته.
+    """
+    raw, ctype = _media_fetch(url)
+    if not raw:
+        raise RuntimeError("الملف فاضي أو مش متاح")
+    src = UPLOAD_DIR / f"src_{os.urandom(3).hex()}.mp4"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(raw)
+    out = UPLOAD_DIR / f"{os.urandom(4).hex()}_reel.mp4"
+    vf = ("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+          if vertical else "scale=-2:1280")
+    _run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", str(src),
+          "-t", str(int(seconds)), "-vf", vf, "-c:v", "libx264", "-crf", "20",
+          "-preset", "veryfast", "-c:a", "aac", "-b:a", "128k", str(out)])
+    data = out.read_bytes()
+    log.info("METRIC stage=reel bytes=%d seconds=%s start=%s", len(data), seconds, start)
+    return {"url": _save_out(data, "reel.mp4"), "bytes": len(data),
+            "seconds": int(seconds), "vertical": bool(vertical)}
+
+
+engine.TOOLS.append(tool_make_reel)
+
+
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "video")
 EDIT_RE = re.compile(r"(مونتاج|اقطع|قص|شيل الصوت|استخرج الصوت|ركب|دمج|ريز|مقاس|ترجمة|حرق|ريلز|reel|مشهد|فيديو)", re.I)
 
