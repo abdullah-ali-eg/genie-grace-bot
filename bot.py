@@ -593,6 +593,16 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.info("voice note recorded, no media task")
         except Exception:
             log.warning("voice to room failed", exc_info=True)
+    if TTS_RE.search(said or "") and MULTI_RE.search(said or ""):
+        try:
+            ok, n, line = await asyncio.to_thread(_tts_send_multi, said, update.effective_user.id)
+            if not ok:
+                await msg.reply_text("الريكورد اتطلع بس ما اتبعتش، هجرب تاني.")
+            return
+        except Exception as e:
+            log.warning("tts multi from voice failed: %s", str(e)[:200])
+            await msg.reply_text("مقدرتش أطلع الريكورد بخمس لغات دلوقتي.")
+            return
     if TTS_RE.search(said or ""):
         try:
             ok, n, line = await asyncio.to_thread(_tts_send, said, update.effective_user.id)
