@@ -278,6 +278,34 @@ def set_relay_cursor(slug, mid):
         return r["relay"]
 
 
+# ============================ حقائق الأسعار والباقات ============================
+
+def facts(slug):
+    with _LOCK:
+        r = _load()["rooms"].get(slug)
+        return dict(r.get("facts") or {}) if r else {}
+
+
+def set_fact(slug, key, value):
+    """عبدالله بس بيضيف الحقايق دي (محمية بالتوكن). قيمة فاضية = مسح."""
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        k = (key or "").strip()[:80]
+        v = (value or "").strip()[:500]
+        if not k:
+            return None
+        f = r.setdefault("facts", {})
+        if v:
+            f[k] = v
+        else:
+            f.pop(k, None)
+        _save(data)
+        return dict(f)
+
+
 # ============================ المهام ============================
 
 def tasks(slug):

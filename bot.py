@@ -908,18 +908,6 @@ def start_health_server():
                     if action == "claim":
                         t = room.claim_next(slug, body.get("agent") or "وكيل")
                         return self._json(200, {"ok": True, "task": t})
-                    if action == "plan":
-                        t = room.set_steps(slug, body.get("id"), body.get("agent") or "وكيل",
-                                           body.get("steps") or [])
-                        if not t:
-                            return self._json(400, {"error": "project not found or steps empty"})
-                        return self._json(200, {"ok": True, "task": t})
-                    if action == "step":
-                        t = room.step_done(slug, body.get("id"), body.get("agent") or "وكيل",
-                                           body.get("n"), body.get("note") or "")
-                        if not t:
-                            return self._json(400, {"error": "project or step not found"})
-                        return self._json(200, {"ok": True, "task": t})
                     if action == "done":
                         t = room.finish_task(slug, body.get("id"), body.get("agent") or "وكيل",
                                              body.get("result") or "")
@@ -933,6 +921,17 @@ def start_health_server():
                             return self._json(401, {"error": "unauthorized"})
                         n = room.delete_messages(slug, body.get("ids") or [])
                         return self._json(200, {"ok": True, "removed": n})
+                    if action == "fact":
+                        if not KB_TOKEN or (self.headers.get("Authorization") or "").strip() != f"Bearer {KB_TOKEN}":
+                            return self._json(401, {"error": "unauthorized"})
+                        f = room.set_fact(slug, body.get("key"), body.get("value") or "")
+                        if f is None:
+                            return self._json(400, {"error": "key is required"})
+                        return self._json(200, {"ok": True, "facts": f})
+                    if action == "facts":
+                        if not KB_TOKEN or (self.headers.get("Authorization") or "").strip() != f"Bearer {KB_TOKEN}":
+                            return self._json(401, {"error": "unauthorized"})
+                        return self._json(200, {"facts": room.facts(slug)})
                     if action == "config":
                         return self._json(200, {"ok": True,
                                                 "auto": room.set_auto(slug, body.get("auto", True))})
@@ -1085,6 +1084,18 @@ def _generate_stream(prompt, system, key):
     log.info("METRIC stage=model_stream key=%s ms=%d", KeyPool.label(key), int((time.time() - _t) * 1000))
 
 
+def _facts_block(slug):
+    """حقائق الأسعار والباقات اللي عبدالله بس بيضيفها — مفيش تخمين."""
+    try:
+        f = room.facts(slug)
+    except Exception:
+        return ""
+    if not f:
+        return "\n\nحقائق Grace: (فاضية — لو محتاج سعر أو تفاصيل باقة، اطلبها منه)"
+    lines = "\n".join(f"- {k}: {v}" for k, v in f.items())
+    return "\n\nحقائق Grace (المصدر الوحيد للأرقام):\n" + lines
+
+
 def _reply_prompt(slug, incoming, agent):
     r = room.get(slug) or {}
     members = ", ".join(a["name"] for a in room.agents(slug)) or "عبدالله"
@@ -1097,8 +1108,13 @@ def _reply_prompt(slug, incoming, agent):
         "لو الرسالة من عبدالله: رد عليه هو، مش على الوكلاء التانيين.\n"
         "متتكلمش مع وكيل تاني في الغرفة ولا ترد على سلام أو كلمة واحدة.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
-        "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة."
-    )
+        "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة.\n"
+        "مهم: إنت مش عندك أدوات تنفيذ هنا (مفيش رفع ولا إرسال ولا حجز ولا لينكات). "
+        "لو الطلب محتاج تنفيذ حقيقي، اكتب «مقدرش أنفذ ده من هنا» واقترح أقرب حاجة تعملها. "
+        "ممنوع تمامًا تقول إنك عملت فعل مش معمول.\n"
+        "لو الطلب فيه سعر أو باقة، استخدم حقائق Grace اللي تحت بس. "
+        "ولو السعر مش موجود فيها اكتب «محتاج منك السعر» ومتخمنش رقم."
+    ) + _facts_block(slug)
     prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12) + kb_block_for(incoming["text"], 3, 600)
               + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
               + f"اكتب ردك إنت ({agent['name']}) كرسالة واحدة قصيرة للغرفة.")
@@ -1277,174 +1293,6 @@ def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
     if parts:
         return _generate(parts + [prompt], system, key=key)
     return _generate(prompt, system, key=key)
-
-
-def _plan_steps(title, key=None, role_prompt=""):
-    """الوكيل بيقسم المشروع لخطوات تنفيذية بالترتيب."""
-    system = ("إنت وكيل شغال في غرفة وكلاء. بتاخد مشروع كامل وتقسمه خطوات تنفيذية "
-              "مرتبة، وبعدين تنفذها واحدة واحدة. "
-              "ممنوع تمامًا تدّعي إنك عملت فعل خارج الغرفة (رفع ملف، إرسال، لينك، حجز) — "
-              "إنت بتكتب كلام وتحليل بس، ولو الخطوة محتاجة تنفيذ حقيقي قول إنها محتاجة تنفيذ.")
-    prompt = (f"المشروع:\n{title}\n\n"
-              "لو الطلب سؤال بسيط أو حاجة تتعمل في رد واحد: اكتب خطوة واحدة بس. "
-              "لو مشروع حقيقي متعدد الأجزاء: من ٢ إلى ٥ خطوات. "
-              "كل خطوة في سطر لوحدها يبدأ برقمها «١) ». من غير أي مقدمة ولا كلام تاني.")
-    out = _generate(prompt, system, key=key) or ""
-    steps = []
-    for ln in out.splitlines():
-        s = re.sub(r"^\s*[-•*]?\s*[\(\[]?\s*[0-9٠-٩]+\s*[\)\.\-:]?\s*", "", ln).strip()
-        if len(s) >= 4:
-            steps.append(s[:300])
-        if len(steps) >= 5:
-            break
-    return steps
-
-
-def _run_step(task, step, prior, key=None):
-    """تنفيذ خطوة واحدة مع الاستعانة بنتايج اللي قبلها."""
-    system = ("إنت وكيل بتنفذ مشروع خطوة بخطوة. نفّذ الخطوة المطلوبة بس، "
-              "واكتب نتيجتها عمليًا ومختصرة بالعربي المصري، من غير مقدمات. "
-              "ممنوع تدّعي إنك عملت فعل خارج الغرفة (رفع، إرسال، لينك، حجز) — "
-              "لو الخطوة محتاجة تنفيذ حقيقي اكتب إنها محتاجة تنفيذ من عبدالله.")
-    done = "\n".join(f"- خطوة {n}: {r[:300]}" for n, r in prior) or "(لسه مفيش)"
-    prompt = (f"المشروع #{task['id']}: {task['title']}\n\n"
-              f"اللي خلص قبل كده:\n{done}\n\n"
-              f"الخطوة المطلوبة دلوقتي (رقم {step['n']}):\n{step['text']}\n\n"
-              "اكتب نتيجة الخطوة دي بس، ٣ سطور كتير.")
-    prompt += kb_block_for(task["title"] + " " + step["text"])
-    parts = _file_parts(task["title"] + "\n" + step["text"])
-    if parts:
-        return _generate(parts + [prompt], system, key=key) or ""
-    return _generate(prompt, system, key=key) or ""
-
-
-def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
-    """وكيل بيستلم مشروع كامل لوحده: يخطط خطواته، ينفذها بالترتيب، ويسلم النتيجة."""
-    if not ROOM_SLUG or (not key and not KEYS.keys):
-        return
-
-    while True:
-        time.sleep(3)
-        try:
-            t = room.claim_next(ROOM_SLUG, agent_name)
-            if not t:
-                continue
-            log.info("project #%s claimed by %s (key %s)", t["id"], agent_name,
-                     KeyPool.label(key) if key else "-")
-            room.post(ROOM_SLUG, agent_name,
-                      f"استلمت المشروع #{t['id']} — هخطط خطواته وأنفذها لوحدي.", kind="agent")
-            try:
-                steps = t.get("steps") or []
-                if not steps and re.search(r"/files?/[A-Za-z0-9_\-]+/", t["title"]):
-                    # مهمة فيها ملف (فيديو/صورة/PDF): خطوة واحدة بتملف الملف نفسه للموديل
-                    steps = ["حلّل الملف المرفق نفسه: قول إيه اللي فيه بالتفصيل، وإيه اللي ينفع تعمله بيه."]
-                    t = room.set_steps(ROOM_SLUG, t["id"], agent_name, steps) or t
-                    steps = t.get("steps") or []
-                if not steps:
-                    steps = _plan_steps(t["title"], key=key, role_prompt=role_prompt)
-                    if not steps:
-                        steps = [t["title"][:300]]
-                    t = room.set_steps(ROOM_SLUG, t["id"], agent_name, steps) or t
-                    steps = t.get("steps") or []
-                plan_txt = "\n".join(f"{s['n']}) {s['text']}" for s in steps)
-                if len(steps) > 1:
-                    room.post(ROOM_SLUG, agent_name,
-                              f"خطة المشروع #{t['id']} ({len(steps)} خطوات):\n{plan_txt}", kind="agent")
-                prior = []
-                for s in steps:
-                    note = _run_step(t, s, prior, key=key)
-                    room.step_done(ROOM_SLUG, t["id"], agent_name, s["n"], note)
-                    prior.append((s["n"], note))
-                final = "\n".join(f"{n}) {r.strip()}" for n, r in prior)
-            except Exception as e:
-                room.release_task(ROOM_SLUG, t["id"], agent_name)
-                log.warning("project #%s failed by %s: %s", t["id"], agent_name, str(e)[:200])
-                room.post(ROOM_SLUG, agent_name,
-                          f"مقدرتش أخلّص المشروع #{t['id']} — رجعته للطابور. ({str(e)[:120]})", kind="agent")
-                continue
-            room.finish_task(ROOM_SLUG, t["id"], agent_name, final)
-            room.post(ROOM_SLUG, agent_name,
-                      f"✅ خلصت المشروع #{t['id']} ({len(prior)} خطوات):\n{final}", kind="agent")
-            log.info("project #%s done by %s in %d steps", t["id"], agent_name, len(prior))
-        except Exception:
-            log.exception("task worker error")
-            time.sleep(15)
-
-
-MEDIA_RE = re.compile(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+")
-
-
-def _media_fetch(url):
-    """أداة الوسائط الحقيقية: تنزيل الملف من مسار الغرفة (فيديو/صورة/PDF)."""
-    _t = time.time()
-    with urllib.request.urlopen(url, timeout=180) as r:
-        raw = r.read(20 * 1024 * 1024)
-        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
-    if not raw:
-        raise RuntimeError("empty file")
-    log.info("METRIC stage=media_fetch bytes=%d ctype=%s ms=%d", len(raw), ctype,
-             int((time.time() - _t) * 1000))
-    return raw, ctype
-
-
-def room_media_worker(agent_name="حورس", key=None):
-    """أداة الوسائط: مهمة فيها ملف → تنزيل حقيقي → الموديل يشوفه → سطر حالة من الكود."""
-    if not ROOM_SLUG:
-        return
-    while True:
-        time.sleep(4)
-        try:
-            target = None
-            for t in room.tasks(ROOM_SLUG):
-                if t.get("status") == "open" and MEDIA_RE.search(t.get("title") or ""):
-                    target = t
-                    break
-            if not target:
-                continue
-            t = room.claim_task(ROOM_SLUG, target["id"], agent_name)
-            if not t:
-                continue
-            url = MEDIA_RE.search(t["title"]).group(0)
-            log.info("media task #%s claimed by %s", t["id"], agent_name)
-            try:
-                raw, ctype = _media_fetch(url)
-            except Exception as e:
-                log.warning("media fetch failed #%s: %s", t["id"], str(e)[:150])
-                room.finish_task(ROOM_SLUG, t["id"], agent_name, "media_fetch_failed")
-                room.post(ROOM_SLUG, agent_name,
-                          "مقدرش أفتح الملف. لو بعته تاني هحاول، أو اكتبلي وصفه وأنا أشتغل عليه.",
-                          kind="agent")
-                continue
-            if not (ctype.startswith("video/") or ctype.startswith("image/") or ctype == "application/pdf"):
-                room.finish_task(ROOM_SLUG, t["id"], agent_name, "unsupported:" + ctype)
-                room.post(ROOM_SLUG, agent_name,
-                          f"الملف من نوع {ctype} — مش بقدر أقراه. أقدر أقرا فيديو أو صورة أو PDF.",
-                          kind="agent")
-                continue
-            system = ("إنت وكيل في غرفة عبدالله. بتشوف الملف المرفق بنفسك وتوصف اللي فيه "
-                      "بالعربي المصري، وبتقول ينفع يتعمل بيه إيه. ممنوع تدّعي إنك عملت أي فعل "
-                      "خارج الغرفة. اتكلم على اللي شايفه بس.")
-            prompt = ("حلّل الملف المرفق: قول إيه اللي فيه بالتفصيل (المشاهد/الناس/المكان/الكلام "
-                      "المكتوب لو موجود)، وجودته، وأهم ٣ حاجات ينفع يتعملوا بيه.")
-            try:
-                out = _generate([types.Part.from_bytes(data=raw, mime_type=ctype), prompt],
-                                system, key=key) or ""
-            except Exception as e:
-                log.warning("media model failed #%s: %s", t["id"], str(e)[:150])
-                room.release_task(ROOM_SLUG, t["id"], agent_name)
-                continue
-            cur = room.get(ROOM_SLUG) or {}
-            still = [x for x in (cur.get("tasks") or []) if int(x.get("id") or 0) == int(t["id"])]
-            if not still or still[0].get("status") != "claimed":
-                log.info("media task #%s cancelled — output dropped", t["id"])
-                continue
-            room.finish_task(ROOM_SLUG, t["id"], agent_name, out[:4000])
-            head = f"تم فتح الملف فعلاً ({ctype}، {len(raw) // 1024} كيلو). اللي فيه:"
-            room.post(ROOM_SLUG, agent_name, head + "\n" + out.strip()[:3000], kind="agent")
-            log.info("media task #%s done by %s", t["id"], agent_name)
-        except Exception:
-            log.exception("media worker error")
-            time.sleep(15)
 
 
 def room_relay_loop():
