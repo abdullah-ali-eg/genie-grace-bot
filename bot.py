@@ -519,9 +519,27 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
             await msg.reply_text("🗓️ اتسجلت:\n" + _sched_line(job) + "\nهتنفذ لوحدها وهتوصلك هنا.")
             return
 
+    _sk_name = None
     sk = skill_block(text)
     if sk:
+        _sk_name = (re.search(r"\[مهارة محمّلة: ([^\]]+)\]", sk) or [None, None])[1]
         text = sk + "\nطلب عبدالله: " + text
+
+    # مسار حتمي: لو الطلب ريل وفيه لينك فيديو، الكود نفسه بينفذ الأداة (مش الموديل)
+    _m = MEDIA_RE.search(text)
+    if _sk_name == "reel-from-footage" and _m:
+        await ack.edit_text("⏳ بجهز الريل…")
+        try:
+            res = await asyncio.to_thread(tool_make_reel, _m.group(0), 15, 0.0, True)
+            with open(res["path"], "rb") as fh:
+                await ctx.bot.send_document(chat_id=msg.chat_id, document=fh, filename="reel.mp4")
+            await msg.reply_text(
+                f"الريل جاهز: {res['seconds']} ثانية، ١٠٨٠×١٩٢٠، {res['bytes'] // 1024} كيلو، "
+                f"بصوت الفيديو الأصلي.\n{res['url']}")
+        except Exception as e:
+            log.warning("reel tool failed: %s", str(e)[:200])
+            await msg.reply_text(f"مقدرتش أطلع الريل: {str(e)[:150]}")
+        return
 
     before = snapshot()
     ack = await msg.reply_text("⏳ ثانية يا فندم…")   # رد فوري بدل السكات
@@ -2071,8 +2089,8 @@ def tool_make_reel(url: str, seconds: int = 15, start: float = 0.0, vertical: bo
           "-t", str(int(seconds)), "-vf", vf, "-c:v", "libx264", "-crf", "20",
           "-preset", "veryfast", "-c:a", "aac", "-b:a", "128k", str(out)])
     data = out.read_bytes()
-    log.info("METRIC stage=reel bytes=%d seconds=%s start=%s", len(data), seconds, start)
-    return {"url": _save_out(data, "reel.mp4"), "bytes": len(data),
+    log.info("METRIC stage=reel bytes=%d seconds=%s start=%s path=%s", len(data), seconds, start, out.name)
+    return {"url": _save_out(data, "reel.mp4"), "path": str(out), "bytes": len(data),
             "seconds": int(seconds), "vertical": bool(vertical)}
 
 
