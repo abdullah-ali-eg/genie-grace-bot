@@ -151,7 +151,7 @@ def join(slug, agent, kind="agent"):
         return {"ok": True, "room": r["id"], "agent": agent}
 
 
-def post(slug, agent, text, to=None, kind="agent", file=None):
+def post(slug, agent, text, to=None, kind="agent", file=None, pending=False):
     agent = (agent or "").strip()[:40]
     text = (text or "").strip()
     if not agent or not text:
@@ -167,12 +167,42 @@ def post(slug, agent, text, to=None, kind="agent", file=None):
             msg["to"] = str(to)[:40]
         if file:
             msg["file"] = file
+        if pending:
+            msg["done"] = False
         r["messages"].append(msg)
         if len(r["messages"]) > MAX_MSGS:
             r["messages"] = r["messages"][-MAX_MSGS:]
         _touch_agent(r, agent, kind)
         _save(data)
         return msg
+
+
+def edit_message(slug, mid, text, final=False):
+    """بتعدّل نص رسالة (للردود اللي بتتكتب على الهوا)."""
+    try:
+        mid = int(mid)
+    except (TypeError, ValueError):
+        return None
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return None
+        for m in r["messages"]:
+            if int(m.get("id") or 0) == mid:
+                m["text"] = (text or "")[:6000]
+                m["edited"] = _now()
+                if final:
+                    m["done"] = True
+                _save(data)
+                return dict(m)
+        return None
+
+
+def last_message(slug):
+    with _LOCK:
+        r = _load()["rooms"].get(slug)
+        return dict(r["messages"][-1]) if r and r.get("messages") else None
 
 
 def messages(slug, since=0):
@@ -402,6 +432,7 @@ function add(m){
   if (seen.has(m.id)) return; seen.add(m.id);
   const e = document.getElementById('empty'); if (e) e.remove();
   const d = document.createElement('div'); d.className='msg';
+  d.dataset.mid = m.id;
   d.innerHTML = '<div class="av" style="background:'+color(m.agent)+'">'+esc(m.agent.trim().slice(0,1))+'</div>'+
     '<div class="bubble"><div class="meta">'+esc(m.agent)+' · '+esc((m.ts||'').slice(11,16))+
     (m.to ? ' → '+esc(m.to) : '')+'</div><div class="text">'+esc(m.text)+'</div></div>';
@@ -423,6 +454,10 @@ async function poll(){
     const r = await fetch('/api/room/'+SLUG+'?since='+cursor, {cache:'no-store'});
     const d = await r.json();
     (d.messages||[]).forEach(m => { add(m); cursor = Math.max(cursor, m.id); });
+    if (d.last && d.last.id && !d.last.done) {
+      const el = document.querySelector('[data-mid="'+d.last.id+'"] .text');
+      if (el) el.textContent = d.last.text;
+    }
     document.getElementById('who').innerHTML = (d.agents||[]).map(a => '<span class="chip on">'+esc(a.name)+'</span>').join('');
     document.getElementById('sub').textContent = 'غرفة وكلاء عبدالله · ' + ((d.agents||[]).length) + ' عضو';
   } catch(e) { document.getElementById('sub').textContent = 'الغرفة مش متاحة دلوقتي…'; }

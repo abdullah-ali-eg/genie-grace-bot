@@ -171,6 +171,7 @@ ROOM_SLUG = ""
 
 UPLOAD_DIR = engine.DATA_DIR / "uploads"
 KB_FILE = engine.DATA_DIR / "kb.json"
+KB_TOKEN = (os.environ.get("KB_TOKEN") or "").strip()
 KB = {"entries": []}
 
 
@@ -207,7 +208,9 @@ def kb_search(q, limit=5):
 
 
 def kb_block_for(text, n=4, chars=800):
+    _t = time.time()
     hits = kb_search(text, n)
+    log.info("METRIC stage=kb_search ms=%d hits=%d", int((time.time() - _t) * 1000), len(hits))
     if not hits:
         return ""
     out = ["\n\nمن ذاكرة الشغل عند عبدالله (مرجع من ٢٣ نوفمبر — استخدمه لو مفيد):"]
@@ -228,6 +231,38 @@ def _save_upload(raw, filename, mime):
     (UPLOAD_DIR / f"{fid}_{safe}").write_bytes(raw)
     url = f"{_base_url()}/files/{fid}/{urllib.parse.quote(safe)}"
     return fid, safe, url
+
+
+def _register_remote(file_id, name, mime, size):
+    """بنسجّل الملف بمعلوماته بس — من غير تنزيل. التنزيل بيحصل لما حد يطلبه."""
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    fid = os.urandom(4).hex()
+    (UPLOAD_DIR / f"{fid}.meta.json").write_text(
+        json.dumps({"file_id": file_id, "name": name, "mime": mime, "size": size},
+                   ensure_ascii=False), encoding="utf-8")
+    return fid, f"{_base_url()}/file/{fid}/{urllib.parse.quote(name)}"
+
+
+def _fetch_remote(fid):
+    """بينزّل الملف من تليجرام أول مرة بس، وبعدها بيخدمه من الكاش."""
+    meta_p = UPLOAD_DIR / f"{fid}.meta.json"
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    cached = UPLOAD_DIR / f"{fid}.cached"
+    if cached.exists():
+        return cached, meta
+    _t = time.time()
+    r = urllib.request.urlopen(
+        f"https://api.telegram.org/bot{TOKEN}/getFile?file_id={meta['file_id']}", timeout=30)
+    d = json.loads(r.read())
+    if not d.get("ok"):
+        raise RuntimeError(d.get("description") or "getFile failed")
+    fp = d["result"]["file_path"]
+    with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{fp}", timeout=180) as rr:
+        data = rr.read()
+    cached.write_bytes(data)
+    log.info("METRIC stage=file_fetch fid=%s bytes=%d ms=%d", fid, len(data),
+             int((time.time() - _t) * 1000))
+    return cached, meta
 
 
 def _room_url(slug=None):
@@ -508,18 +543,15 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     obj = msg.document or msg.video or msg.audio or (msg.photo[-1] if msg.photo else None)
     if obj is None:
         return
-    tg_file = await ctx.bot.get_file(obj.file_id)
-    raw = bytes(await tg_file.download_as_bytearray())
-    name = getattr(obj, "file_name", None) or (
-        f"photo_{int(time.time())}.jpg" if msg.photo else f"file_{int(time.time())}")
-    mime = getattr(obj, "mime_type", None) or (
-        "image/jpeg" if msg.photo else "application/octet-stream")
-    fid, safe, url = await asyncio.to_thread(_save_upload, raw, name, mime)
-    kb = max(1, len(raw) // 1024)
-    line = f"📎 ملف جديد: {safe} ({mime}, {kb}KB)\n{url}"
+    name = getattr(obj, "file_name", None) or f"file_{int(time.time())}"
+    mime = getattr(obj, "mime_type", None) or "application/octet-stream"
+    size = getattr(obj, "file_size", 0) or 0
+    fid, url = await asyncio.to_thread(_register_remote, obj.file_id, name, mime, size)
+    kb = max(1, size // 1024)
+    line = f"📎 ملف جديد: {name} ({mime}, {kb}KB)\n{url}"
     room.post(ROOM_SLUG, ROOM_BOT_NAME, line, kind="telegram",
-              file={"name": safe, "url": url, "mime": mime, "size": len(raw)})
-    await msg.reply_text("📎 استلمت الملف وحطيته في الغرفة:\n" + url)
+              file={"name": name, "url": url, "mime": mime, "size": size})
+    await msg.reply_text("📎 الملف دخل الغرفة (من غير تنزيل، بيتنزّل لما حد يحتاجه):\n" + url)
 
 
 def _file_parts(text):
@@ -625,6 +657,10 @@ def start_health_server():
                                            + (items or "<li>مفيش غرف</li>") + "</ul>",
                                       "text/html; charset=utf-8")
                 if parts and parts[0] == "kb":
+                    if KB_TOKEN:
+                        auth = (self.headers.get("Authorization") or "").strip()
+                        if auth != f"Bearer {KB_TOKEN}":
+                            return self._json(401, {"error": "unauthorized"})
                     if len(parts) == 1:
                         return self._json(200, {"count": len(KB.get("entries", [])),
                                                 "index": kb_index()})
@@ -656,6 +692,7 @@ def start_health_server():
                         "agents": room.agents(slug),
                         "messages": room.messages(slug, since=since),
                         "cursor": room.cursor(slug),
+                        "last": room.last_message(slug),
                         "url": _room_url(slug),
                     })
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "tasks":
@@ -671,6 +708,25 @@ def start_health_server():
                     })
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
+                if len(parts) >= 2 and parts[0] == "file":
+                    fid = parts[1]
+                    try:
+                        path, meta = _fetch_remote(fid)
+                    except Exception as e:
+                        log.warning("file fetch failed %s: %s", fid, str(e)[:120])
+                        return self._send(502, "تعذر جلب الملف من تليجرام: " + str(e)[:120])
+                    self.send_response(200)
+                    self.send_header("Content-Type", meta.get("mime") or "application/octet-stream")
+                    self.send_header("Content-Length", str(path.stat().st_size))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.end_headers()
+                    with open(path, "rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    return
                 if len(parts) >= 3 and parts[0] == "files":
                     fid = parts[1]
                     hit = None
@@ -720,9 +776,11 @@ def start_health_server():
                         return self._json(404, {"error": "room not found"})
                     action = parts[3] if len(parts) > 3 else ""
                     if action == "post":
+                        _t = time.time()
                         m = room.post(slug, body.get("agent") or "",
                                       body.get("text") or "", to=body.get("to"),
                                       kind=body.get("kind") or "agent")
+                        log.info("METRIC stage=http_post ms=%d", int((time.time() - _t) * 1000))
                         if not m:
                             return self._json(400, {"error": "agent and text are required"})
                         return self._json(200, {"ok": True, "message": m, "cursor": m["id"]})
@@ -860,7 +918,9 @@ def _generate(prompt, system, key=None):
     cfg = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
     if key:
         try:
+            _t = time.time()
             resp = _client_for(key).models.generate_content(model=MODEL, contents=prompt, config=cfg)
+            log.info("METRIC stage=model key=%s ms=%d", KeyPool.label(key), int((time.time() - _t) * 1000))
             return (getattr(resp, "text", None) or "").strip()
         except Exception as e:
             KEYS.fail(key, e)
@@ -879,7 +939,24 @@ def _generate(prompt, system, key=None):
     raise last or RuntimeError("gemini failed")
 
 
-def _gemini_reply(slug, incoming, agent):
+def _generate_stream(prompt, system, key):
+    """نفس النداء بس بالبث — بنرجّع النص حتة حتة عشان الغرفة تتحدّث وهي بتتكتب."""
+    cfg = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
+    _t = time.time()
+    stream = _client_for(key).models.generate_content_stream(model=MODEL, contents=prompt, config=cfg)
+    first = None
+    for chunk in stream:
+        t = getattr(chunk, "text", None)
+        if not t:
+            continue
+        if first is None:
+            first = int((time.time() - _t) * 1000)
+            log.info("METRIC stage=model_first_token key=%s ms=%d", KeyPool.label(key), first)
+        yield t
+    log.info("METRIC stage=model_stream key=%s ms=%d", KeyPool.label(key), int((time.time() - _t) * 1000))
+
+
+def _reply_prompt(slug, incoming, agent):
     r = room.get(slug) or {}
     members = ", ".join(a["name"] for a in room.agents(slug)) or "عبدالله"
     system = (
@@ -894,7 +971,17 @@ def _gemini_reply(slug, incoming, agent):
     prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12) + kb_block_for(incoming["text"], 3, 600)
               + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
               + f"اكتب ردك إنت ({agent['name']}) كرسالة واحدة قصيرة للغرفة.")
+    return prompt, system
+
+
+def _gemini_reply(slug, incoming, agent):
+    prompt, system = _reply_prompt(slug, incoming, agent)
     return _generate(prompt, system, key=agent["key"])
+
+
+def _gemini_reply_stream(slug, incoming, agent):
+    prompt, system = _reply_prompt(slug, incoming, agent)
+    yield from _generate_stream(prompt, system, agent["key"])
 
 
 def _pick_agent(text, cursor):
@@ -941,9 +1028,17 @@ def room_gemini_loop():
                 if budget >= 8:
                     continue
                 agent, ai = _pick_agent(m.get("text"), ai)
+                ph = room.post(ROOM_SLUG, agent["name"], "…", kind="ai", pending=True)
+                buf, last_edit, t0 = "", 0.0, time.time()
                 try:
-                    text = _gemini_reply(ROOM_SLUG, m, agent)
+                    for piece in _gemini_reply_stream(ROOM_SLUG, m, agent):
+                        buf = (buf + piece)[:4000]
+                        if time.time() - last_edit >= 3:
+                            room.edit_message(ROOM_SLUG, ph["id"], buf)
+                            last_edit = time.time()
                 except Exception as e:
+                    room.edit_message(ROOM_SLUG, ph["id"],
+                                      f"⚠️ مقدرتش أرد دلوقتي ({str(e)[:80]})", final=True)
                     log.warning("agent %s silent: %s", agent["name"], str(e)[:160])
                     if time.time() - told > 1800:
                         told = time.time()
@@ -951,11 +1046,11 @@ def room_gemini_loop():
                                   f"⚠️ مفتاح {agent['name']} وقع — الوكيل ده مش هيرد لحد ما نصلّحه.",
                                   kind="system")
                     continue
-                if text:
-                    room.post(ROOM_SLUG, agent["name"], text, kind="ai")
-                    budget += 1
-                    log.info("reply by %s (key %s) %s chars", agent["name"],
-                             KeyPool.label(agent["key"]), len(text))
+                room.edit_message(ROOM_SLUG, ph["id"], buf or "…", final=True)
+                budget += 1
+                log.info("METRIC stage=reply_total agent=%s key=%s ms=%d chars=%d",
+                         agent["name"], KeyPool.label(agent["key"]),
+                         int((time.time() - t0) * 1000), len(buf))
         except Exception:
             log.exception("gemini room loop error")
             time.sleep(20)
@@ -1010,18 +1105,25 @@ def room_relay_loop():
     """أي كلام جديد في الغرفة من غير جني جرايس بيوصل لعبدالله على تليجرام."""
     if not ROOM_SLUG:
         return
-    seen = room.cursor(ROOM_SLUG)
+    relayed = set()
     while True:
         time.sleep(5)
         try:
             owner = _read_json(OWNER_FILE, {}).get("owner_id")
             if not owner:
                 continue
-            for m in room.messages(ROOM_SLUG, since=seen):
-                seen = m["id"]
-                if (m.get("agent") or "") in (ROOM_BOT_NAME, "عبدالله"):
+            cur = room.cursor(ROOM_SLUG)
+            for m in room.messages(ROOM_SLUG, since=max(0, cur - 25)):
+                mid = m.get("id")
+                if mid in relayed:
                     continue
-                _tg_send(owner, f"🏠 {m['agent']}: {m['text']}")
+                if not m.get("done", True):
+                    continue          # لسه بيتكتب
+                if (m.get("agent") or "") in (ROOM_BOT_NAME, "عبدالله"):
+                    relayed.add(mid)
+                    continue
+                if _tg_send(owner, f"🏠 {m['agent']}: {m['text']}"):
+                    relayed.add(mid)
         except Exception:
             log.exception("room relay loop error")
             time.sleep(20)
