@@ -533,10 +533,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             _auto_task(f"عبدالله بعت لينك: {url}\n{note}\n\n{body}")
     if TTS_RE.search(text):
         try:
-            line = _say_text(text)
-            ogg = await asyncio.to_thread(tool_tts, line, "Aoede")
-            await asyncio.to_thread(_tg_send_voice, update.effective_user.id, ogg, "")
-            room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ فويس نوت بصوت أنثى: «{line}»", kind="telegram")
+            ok, n, line = await asyncio.to_thread(_tts_send, text, update.effective_user.id)
+            room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ ريكورد بصوتي: «{line}»", kind="telegram")
+            if not ok:
+                await update.message.reply_text("الريكورد اتطلع بس ما اتبعتش، هجرب تاني.")
             return
         except Exception as e:
             log.warning("tts failed: %s", str(e)[:200])
@@ -579,6 +579,17 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.info("voice note recorded, no media task")
         except Exception:
             log.warning("voice to room failed", exc_info=True)
+    if TTS_RE.search(said or ""):
+        try:
+            ok, n, line = await asyncio.to_thread(_tts_send, said, update.effective_user.id)
+            room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ ريكورد بصوتي: «{line}»", kind="telegram")
+            if not ok:
+                await msg.reply_text("الريكورد اتطلع بس ما اتبعتش، هجرب تاني.")
+            return
+        except Exception as e:
+            log.warning("tts from voice failed: %s", str(e)[:200])
+            await msg.reply_text("مقدرتش أطلع الريكورد دلوقتي.")
+            return
     await run_prompt(update, ctx, "🎙️ " + said)
 
 
@@ -1467,7 +1478,16 @@ def tool_ffmpeg(op, src_path, out_name="out.mp4", **kw):
     return out.read_bytes()
 
 
-TTS_RE = re.compile(r"(سمعني|سمّعني|بصوت|فويس نوت|صوتها|اغني|غنّي|قولها لي)", re.I)
+def _tts_send(text, uid, voice="Aoede"):
+    """يطلع الريكورد ويبعته — ويرجع (نجح؟، عدد البايتات)."""
+    line = _say_text(text)
+    ogg = tool_tts(line, voice)
+    ok = _tg_send_voice(uid, ogg, "")
+    log.info("METRIC stage=tts bytes=%d sent=%s line=%s", len(ogg), ok, line[:60])
+    return ok, len(ogg), line
+
+
+TTS_RE = re.compile(r"(سمعني|سمّعني|بصوت|صوتك|بصوتك|فويس نوت|ريكورد|تسجيل|سجلي|سجل لي|صوتها|اغني|غنّي|قولها لي)", re.I)
 
 
 def _tg_send_voice(uid, ogg, caption=""):
@@ -1492,11 +1512,32 @@ def _tg_send_voice(uid, ogg, caption=""):
     return bool(d.get("ok"))
 
 
+REQ_WORDS = re.compile(
+    r"(سجلي|سجل لي|اعملي|اعمل لي|ريكورد|بصوتك|بصوت|صوتك|سمعني|سمّعني|عايزك تقول|"
+    r"عايزك تقولي|قوليلي|قولي|قول|وابعتيلي|ابعتيلي|ابعتلي|ادد تاسك|نفذ|من فضلك)", re.I)
+
+
 def _say_text(text):
-    """نشيل كلام الطلب ونسيب الجملة اللي تتقال."""
-    t = re.sub(r"^(يا\s+\S+\s+)?(سمعني|سمّعني|قولي|قول|قولها لي)\s*", "", (text or "").strip())
-    t = re.sub(r"\s*(بصوت\s*\S+(\s*\S+)?|ادد تاسك|نفذ)\s*$", "", t).strip()
-    return t or text
+    """الجملة اللي تتقال في الريكورد — الموديل يستخرجها، ولو فشل نشيل كلام الطلب."""
+    raw = (text or "").strip()
+    q = re.search(r"[«\"]([^»\"]{2,200})[»\"]", raw)
+    if q:
+        return q.group(1).strip()
+    try:
+        out = _generate(
+            f"رسالة من عبدالله:\n«{raw}»\n\n"
+            "استخرج الجملة اللي هو عايز تتقال في الريكورد بالحرف، من غير أي كلام زيادة "
+            "ومن غير شرح. اكتب الجملة بس في سطر واحد.",
+            "إنت بتستخرج الجملة المطلوب تسجيلها بالحرف. مفيش شرح ولا مقدمات.",
+            key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
+        out = (out or "").strip().strip("«\"")
+        if out and len(out) <= 300:
+            return out
+    except Exception:
+        log.warning("say_text model failed", exc_info=True)
+    t = REQ_WORDS.sub(" ", raw)
+    t = re.sub(r"\s{2,}", " ", t).strip(" .،:-/")
+    return t or raw
 
 
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "video")
