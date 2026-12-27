@@ -199,6 +199,24 @@ def edit_message(slug, mid, text, final=False):
         return None
 
 
+def delete_messages(slug, ids):
+    """بتحذف رسائل بالمعرّف (لتنضيف تجارب)."""
+    try:
+        ids = {int(i) for i in ids}
+    except (TypeError, ValueError):
+        return 0
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return 0
+        before = len(r.get("messages", []))
+        r["messages"] = [m for m in r.get("messages", []) if int(m.get("id") or 0) not in ids]
+        removed = before - len(r["messages"])
+        _save(data)
+        return removed
+
+
 def last_message(slug):
     with _LOCK:
         r = _load()["rooms"].get(slug)

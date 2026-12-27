@@ -804,6 +804,11 @@ def start_health_server():
                         room.post(slug, t.get("owner") or "وكيل",
                                   f"✅ خلصت المهمة #{t['id']}:\n{t.get('result') or ''}", kind="agent")
                         return self._json(200, {"ok": True, "task": t})
+                    if action == "delete":
+                        if not KB_TOKEN or (self.headers.get("Authorization") or "").strip() != f"Bearer {KB_TOKEN}":
+                            return self._json(401, {"error": "unauthorized"})
+                        n = room.delete_messages(slug, body.get("ids") or [])
+                        return self._json(200, {"ok": True, "removed": n})
                     if action == "config":
                         return self._json(200, {"ok": True,
                                                 "auto": room.set_auto(slug, body.get("auto", True))})
@@ -963,7 +968,8 @@ def _reply_prompt(slug, incoming, agent):
         f"إنت «{agent['name']}» — وكيل عبدالله في غرفته «{r.get('name', 'الغرفة')}».\n"
         f"الأعضاء في الغرفة: {members}.\n"
         "في الغرفة أكتر من وكيل شغالين مع بعض بنفس القدرات، كل واحد بمخه؛ متقولش إنك الوحيد.\n"
-        "اتكلم مصري بسيط ومباشر، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
+        "اتكلم عربي مصري بس، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
+        "ممنوع أي كلمة إنجليزية إلا لو اسم علم أو براند.\n"
         "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
         "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة."
@@ -984,6 +990,59 @@ def _gemini_reply_stream(slug, incoming, agent):
     yield from _generate_stream(prompt, system, agent["key"])
 
 
+GREET_RE = re.compile(
+    r"^\s*(تمام|أوك|اوك|ok|شكرا|شكراً|صباح الخير|مساء الخير|مرحبا|مرحباً|أهلا|اهلا|هاي|hi|hello|"
+    r"ده|دي|ايوة|أيوه|أيوة|لا|نعم|ماشي|حبيبي|صباح|مساء)\b", re.I)
+HUMAN_AGENTS = {"عبدالله"}
+HUMAN_PREFIX = "💬 من تليجرام"
+
+
+def _is_human(m):
+    """الرسالة دي من عبدالله نفسه (من الصفحة أو من تليجرام)؟"""
+    agent = (m.get("agent") or "").strip()
+    text = m.get("text") or ""
+    if agent in HUMAN_AGENTS:
+        return True
+    if agent == ROOM_BOT_NAME and text.startswith(HUMAN_PREFIX):
+        return True
+    return False
+
+
+def _worth_reply(text):
+    """مش بنرد على سلام ولا على كلمة واحدة."""
+    t = re.sub(r"@\S+", "", text or "").strip()
+    if len(t) < 15:
+        return False
+    if GREET_RE.match(t):
+        return False
+    return True
+
+
+def _norm(t):
+    t = re.sub(r"[\s\W]+", " ", (t or "").lower()).strip()
+    return t[:200]
+
+
+def _is_dup(agent_name, text, recent):
+    """نفس الرد أو قريب منه من نفس الوكيل في آخر ٦٠ ثانية -> نرميه."""
+    now = time.time()
+    prev = recent.get(agent_name)
+    if not prev:
+        return False
+    ts, prev_text = prev
+    if now - ts > 60:
+        return False
+    a, b = _norm(prev_text), _norm(text)
+    if not a or not b:
+        return False
+    if a == b or a[:60] == b[:60]:
+        return True
+    sa, sb = set(a.split()), set(b.split())
+    if sa and sb and len(sa & sb) / max(1, len(sa | sb)) > 0.9:
+        return True
+    return False
+
+
 def _pick_agent(text, cursor):
     """مين يرد: الوكيل اللي اتكلموا باسمه، وإلا الدور بين الوكلاء."""
     low = (text or "").lower()
@@ -1001,6 +1060,7 @@ def room_gemini_loop():
     ai = 0
     budget, window = 0, time.time()
     told = 0.0
+    recent_replies = {}
     me = {a["name"].lower() for a in AGENTS} | {"gemini", "جميناي", "جيمناي", "جيميناي"}
     while True:
         time.sleep(1.5)
@@ -1017,12 +1077,10 @@ def room_gemini_loop():
                     continue
                 if (m.get("text") or "").startswith(("✅ خلصت المهمة", "استلمت المهمة", "📋 مهمة جديدة")):
                     continue
-                low = (m.get("text") or "").lower()
-                addressed = ("@" in low and any(t in low for t in ("جيميناي", "جميناي", "جيمناي", "gemini"))) \
-                            or any("@" + a["name"].lower() in low for a in AGENTS) \
-                            or str(m.get("to") or "").strip().lower() in me
-                if not addressed and not auto:
-                    continue
+                if not _is_human(m):
+                    continue          # الوكيل بيرد على عبدالله بس، مش على وكلاء تانيين
+                if not _worth_reply(m.get("text")):
+                    continue          # سلام أو كلمة واحدة — مفيش رد
                 if time.time() - window > 600:
                     window, budget = time.time(), 0
                 if budget >= 8:
@@ -1046,6 +1104,11 @@ def room_gemini_loop():
                                   f"⚠️ مفتاح {agent['name']} وقع — الوكيل ده مش هيرد لحد ما نصلّحه.",
                                   kind="system")
                     continue
+                if _is_dup(agent["name"], buf, recent_replies):
+                    room.edit_message(ROOM_SLUG, ph["id"], "…", final=True)
+                    log.info("dropped duplicate reply from %s", agent["name"])
+                    continue
+                recent_replies[agent["name"]] = (time.time(), buf)
                 room.edit_message(ROOM_SLUG, ph["id"], buf or "…", final=True)
                 budget += 1
                 log.info("METRIC stage=reply_total agent=%s key=%s ms=%d chars=%d",
@@ -1060,6 +1123,7 @@ def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
     system = (
         f"إنت «{agent_name}» — وكيل عبدالله في غرفته، واستلمت مهمة وبتشتغل عليها لوحدك.\n"
         "سلّم نتيجة كاملة وجاهزة للاستخدام، بالعامية المصرية، من غير مقدمات ولا كلام عن نفسك.\n"
+        "ممنوع أي كلمة إنجليزية إلا لو اسم علم أو براند.\n"
         "لو المهمة محتاجة خطوات، اعملها كلها واكتب النتيجة النهائية بس."
     )
     prompt = (f"المهمة #{task['id']}:\n{task['title']}\n\n"
