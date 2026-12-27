@@ -562,8 +562,8 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                       f"🎙️ فويس نوت — التفريغ:\n{said}\n{url}", kind="telegram",
                       file={"name": safe, "url": url, "mime": mime, "size": len(raw)})
             if len(said or "") > 15:
-                _auto_task(f"عبدالله بعت فويس نوت وقال: «{said[:1500]}» — نفّذ اللي طلبه.\n"
-                           f"الملف الصوتي: {url}")
+                # الفويس نوت بيتجاوب عليه في الشات نفسه؛ مفيش مهمة ملف ليه
+                log.info("voice note recorded, no media task")
         except Exception:
             log.warning("voice to room failed", exc_info=True)
     await run_prompt(update, ctx, "🎙️ " + said)
@@ -1357,9 +1357,13 @@ def room_media_worker(agent_name="حورس", key=None):
         try:
             target = None
             for t in room.tasks(ROOM_SLUG):
-                if t.get("status") == "open" and MEDIA_RE.search(t.get("title") or ""):
-                    target = t
-                    break
+                title = t.get("title") or ""
+                if t.get("status") != "open" or not MEDIA_RE.search(title):
+                    continue
+                if "/voice_" in title or ".ogg" in title or ".oga" in title:
+                    continue          # فويس نوت مش ملف وسائط
+                target = t
+                break
             if not target:
                 continue
             t = room.claim_task(ROOM_SLUG, target["id"], agent_name)
