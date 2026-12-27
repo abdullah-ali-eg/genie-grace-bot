@@ -528,7 +528,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     # مسار حتمي: لو الطلب ريل وفيه لينك فيديو، الكود نفسه بينفذ الأداة (مش الموديل)
     _m = MEDIA_RE.search(text)
     if _sk_name == "reel-from-footage" and _m:
-        await ack.edit_text("⏳ بجهز الريل…")
+        await msg.reply_text("⏳ بجهز الريل…")
         try:
             res = await asyncio.to_thread(tool_make_reel, _m.group(0), 15, 0.0, True)
             with open(res["path"], "rb") as fh:
