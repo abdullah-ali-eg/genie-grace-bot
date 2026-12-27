@@ -297,6 +297,29 @@ def replies(slug):
         return dict(r.get("replies") or {}) if r else {}
 
 
+# ============================ تكرار التحديثات (webhook) ============================
+
+def claim_update(slug, update_id, keep=400):
+    """نرجّع True لو التحديث جديد — عشان إعادة إرسال تليجرام ما تنفذش مرتين."""
+    try:
+        update_id = int(update_id)
+    except (TypeError, ValueError):
+        return False
+    with _LOCK:
+        data = _load()
+        r = data["rooms"].get(slug)
+        if not r:
+            return False
+        seen = r.setdefault("seen_updates", [])
+        if update_id in seen:
+            return False
+        seen.append(update_id)
+        if len(seen) > keep:
+            r["seen_updates"] = seen[-keep:]
+        _save(data)
+        return True
+
+
 # ============================ حقائق الأسعار والباقات ============================
 
 def facts(slug):

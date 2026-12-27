@@ -795,6 +795,50 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ============================ سيرفر الصحة والحفظ ============================
 
+TG_SECRET = (os.environ.get("TG_SECRET") or ("genie-" + (KB_TOKEN or "x")[:20])).strip()
+TG_APP = None
+TG_LOOP = None
+
+
+async def _webhook_up(app):
+    """تسجيل الـ webhook بدل polling: تليجرام يحتفظ بالرسايل ويسلّمها للنسخة الشغالة."""
+    base = _base_url()
+    if not base:
+        raise RuntimeError("مفيش عنوان عام للتسجيل")
+    await app.initialize()
+    await app.start()
+    url = f"{base}/tg/{TG_SECRET}"
+    await app.bot.set_webhook(url=url, secret_token=TG_SECRET,
+                              drop_pending_updates=False,
+                              allowed_updates=Update.ALL_TYPES)
+    info = await app.bot.get_webhook_info()
+    log.info("webhook: %s | pending=%s", info.url, getattr(info, "pending_update_count", "?"))
+
+
+def _start_telegram(app):
+    """بنجرب webhook الأول؛ لو فشل بنرجع لـ polling من غير ما نرمي رسايل معلقة."""
+    global TG_APP, TG_LOOP
+    TG_APP = app
+    TG_LOOP = asyncio.new_event_loop()
+    threading.Thread(target=TG_LOOP.run_forever, daemon=True).start()
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_webhook_up(app), TG_LOOP)
+        fut.result(timeout=45)
+        log.info("telegram mode: webhook")
+        return "webhook"
+    except Exception as e:
+        log.warning("webhook setup failed (%s) — falling back to polling", str(e)[:160])
+        try:
+            asyncio.run_coroutine_threadsafe(app.shutdown(), TG_LOOP).result(timeout=15)
+        except Exception:
+            pass
+        threading.Thread(target=lambda: app.run_polling(drop_pending_updates=False,
+                                                        allowed_updates=Update.ALL_TYPES),
+                         daemon=True).start()
+        log.info("telegram mode: polling")
+        return "polling"
+
+
 def start_health_server():
     """سيرفر HTTP صغير: صحة الخدمة + صفحة الغرفة + API الغرفة."""
     import urllib.parse
@@ -1013,6 +1057,25 @@ def start_health_server():
             parts = [x for x in path.split("/") if x]
             body = self._body()
             try:
+                if parts and parts[0] == "tg":
+                    if len(parts) < 2 or parts[1] != TG_SECRET:
+                        return self._json(403, {"error": "forbidden"})
+                    if (self.headers.get("X-Telegram-Bot-Api-Secret-Token") or "") != TG_SECRET:
+                        return self._json(403, {"error": "bad secret"})
+                    upd_id = body.get("update_id")
+                    if TG_APP is None or TG_LOOP is None:
+                        return self._json(503, {"error": "not ready"})
+                    if upd_id is not None and ROOM_SLUG and not room.claim_update(ROOM_SLUG, upd_id):
+                        log.info("duplicate update %s ignored", upd_id)
+                        return self._json(200, {"ok": True, "duplicate": True})
+                    try:
+                        upd = Update.de_json(body, TG_APP.bot)
+                        asyncio.run_coroutine_threadsafe(TG_APP.process_update(upd), TG_LOOP)
+                        log.info("update %s accepted", upd_id)
+                    except Exception as e:
+                        log.warning("update dispatch failed: %s", str(e)[:160])
+                        return self._json(500, {"error": "dispatch"})
+                    return self._json(200, {"ok": True})
                 if path == "/api/rooms":
                     r = room.create(body.get("name") or "غرفة جديدة")
                     return self._json(200, {"room": r, "url": _room_url(r["id"])})
@@ -2123,7 +2186,10 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_file))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     log.info("جني جرايس شغال على موديل %s", MODEL)
-    app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    mode = _start_telegram(app)
+    log.info("telegram ready (%s)", mode)
+    while True:
+        time.sleep(3600)
 
 
 if __name__ == "__main__":
