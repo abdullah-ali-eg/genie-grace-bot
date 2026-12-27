@@ -166,6 +166,50 @@ ROOM_SLUG = ""
 
 
 UPLOAD_DIR = engine.DATA_DIR / "uploads"
+KB_FILE = engine.DATA_DIR / "kb.json"
+KB = {"entries": []}
+
+
+def kb_load():
+    """قاعدة معرفة الوكلاء: فهرس كل شغل عبدالله من ٢٣ نوفمبر (من غير الشخصي والعائلي والفلوس)."""
+    global KB
+    try:
+        KB = json.loads(KB_FILE.read_text(encoding="utf-8"))
+        log.info("kb loaded: %s entries", len(KB.get("entries", [])))
+    except Exception as e:
+        KB = {"entries": []}
+        log.info("kb not loaded (%s)", e)
+
+
+def kb_index():
+    return [{"id": e.get("id"), "title": e.get("title"), "path": e.get("path"),
+             "tags": e.get("tags", []), "chars": e.get("chars", 0)}
+            for e in KB.get("entries", [])]
+
+
+def kb_search(q, limit=5):
+    words = [w for w in re.split(r"\W+", (q or "").lower()) if len(w) > 2]
+    if not words:
+        return []
+    scored = []
+    for e in KB.get("entries", []):
+        hay = ((e.get("title") or "") + " " + " ".join(e.get("tags", [])) + " "
+               + (e.get("text") or "")).lower()
+        score = sum(hay.count(w) for w in words)
+        if score:
+            scored.append((score, e))
+    scored.sort(key=lambda x: -x[0])
+    return [e for _, e in scored[:limit]]
+
+
+def kb_block_for(text, n=4, chars=800):
+    hits = kb_search(text, n)
+    if not hits:
+        return ""
+    out = ["\n\nمن ذاكرة الشغل عند عبدالله (مرجع من ٢٣ نوفمبر — استخدمه لو مفيد):"]
+    for h in hits:
+        out.append(f"### {h.get('title')}  ({h.get('path')})\n" + (h.get("text") or "")[:chars])
+    return "\n\n".join(out)
 
 
 def _base_url():
@@ -557,6 +601,23 @@ def start_health_server():
                     return self._send(200, '<meta charset="utf-8"><h3>الغرف</h3><ul>'
                                            + (items or "<li>مفيش غرف</li>") + "</ul>",
                                       "text/html; charset=utf-8")
+                if parts and parts[0] == "kb":
+                    if len(parts) == 1:
+                        return self._json(200, {"count": len(KB.get("entries", [])),
+                                                "index": kb_index()})
+                    if parts[1] == "search":
+                        q = (qs.get("q") or [""])[0]
+                        try:
+                            n = int((qs.get("n") or ["5"])[0])
+                        except ValueError:
+                            n = 5
+                        res = [{"id": e.get("id"), "title": e.get("title"), "path": e.get("path"),
+                                "snippet": (e.get("text") or "")[:1200]} for e in kb_search(q, n)]
+                        return self._json(200, {"query": q, "count": len(res), "results": res})
+                    for e in KB.get("entries", []):
+                        if e.get("id") == parts[1]:
+                            return self._json(200, e)
+                    return self._json(404, {"error": "not found"})
                 if len(parts) == 3 and parts[0] == "api" and parts[1] == "room":
                     slug = parts[2]
                     r = room.get(slug)
@@ -783,7 +844,7 @@ def _gemini_reply(slug, incoming):
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
         "متتكلمش عن نفسك كبرنامج ولا تذكر موديلات. إنت عضو في الغرفة."
     )
-    prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12)
+    prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12) + kb_block_for(incoming["text"], 3, 600)
               + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
               + f"اكتب ردك إنت ({GEMINI_NAME}) كرسالة واحدة قصيرة للغرفة.")
     return _generate(prompt, system)
@@ -847,6 +908,7 @@ def _gemini_task(slug, task, agent_name):
     )
     prompt = (f"المهمة #{task['id']}:\n{task['title']}\n\n"
               f"سياق آخر الكلام في الغرفة (استخدمه لو مفيد):\n{room.transcript(slug, limit=6)}")
+    prompt += kb_block_for(task["title"])
     parts = _file_parts(task["title"] + "\n" + room.transcript(slug, limit=6))
     if parts:
         return _generate(parts + [prompt], system)
@@ -934,6 +996,7 @@ def main():
         log.warning("GEMINI_API_KEY مش متظبط — البوت هيرد بخطأ")
 
     hf_restore()
+    kb_load()
     ROOM_SLUG = (os.environ.get("ROOM_SLUG") or "").strip() or room.default_slug()
     room.join(ROOM_SLUG, ROOM_BOT_NAME, "telegram")
     room.join(ROOM_SLUG, GEMINI_NAME, "ai")
