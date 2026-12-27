@@ -244,9 +244,21 @@ def _register_remote(file_id, name, mime, size):
 
 
 def _fetch_remote(fid):
-    """بينزّل الملف من تليجرام أول مرة بس، وبعدها بيخدمه من الكاش."""
+    """بينزّل الملف من تليجرام أول مرة بس، وبعدها بيخدمه من الكاش.
+
+    لو الميتا اتمسحت (إعادة تشغيل على استضافة مؤقتة)، بندور على file_id
+    في رسايل الغرفة نفسها ونبني الميتا من جديد — فالملف ما يضيعش.
+    """
     meta_p = UPLOAD_DIR / f"{fid}.meta.json"
-    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    if meta_p.exists():
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    else:
+        meta = _meta_from_room(fid)
+        if not meta:
+            raise RuntimeError("meta lost and file_id not found in room")
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        log.info("meta rebuilt from room for fid=%s", fid)
     cached = UPLOAD_DIR / f"{fid}.cached"
     if cached.exists():
         return cached, meta
@@ -263,6 +275,22 @@ def _fetch_remote(fid):
     log.info("METRIC stage=file_fetch fid=%s bytes=%d ms=%d", fid, len(data),
              int((time.time() - _t) * 1000))
     return cached, meta
+
+
+def _meta_from_room(fid):
+    """بنسترجع معلومات الملف من رسايل الغرفة (فيها file_id)."""
+    try:
+        for m in room.messages(ROOM_SLUG, since=0)[-400:]:
+            f = m.get("file") or {}
+            if not isinstance(f, dict):
+                continue
+            if f.get("file_id") and (fid in (f.get("url") or "")):
+                return {"file_id": f["file_id"], "name": f.get("name") or "file",
+                        "mime": f.get("mime") or "application/octet-stream",
+                        "size": f.get("size") or 0}
+    except Exception:
+        log.warning("meta lookup failed", exc_info=True)
+    return None
 
 
 def _auto_task(text, by="النظام"):
@@ -600,7 +628,8 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     kb = max(1, size // 1024)
     line = f"📎 ملف جديد: {name} ({mime}, {kb}KB)\n{url}"
     room.post(ROOM_SLUG, ROOM_BOT_NAME, line, kind="telegram",
-              file={"name": name, "url": url, "mime": mime, "size": size})
+              file={"name": name, "url": url, "mime": mime, "size": size,
+                    "file_id": obj.file_id})
     if (mime or "").startswith("video/"):
         _auto_task(f"عبدالله بعت فيديو اسمه {name}. نزّله من اللينك ده وحلّله: "
                    f"قول إيه اللي فيه وإيه اللي تعمله بيه.\nاللينك: {url}")
@@ -622,6 +651,8 @@ def _file_parts(text):
                 raw = r.read(18 * 1024 * 1024)
                 ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
             if ctype.startswith("image/") or ctype == "application/pdf":
+                parts.append(types.Part.from_bytes(data=raw, mime_type=ctype))
+            elif ctype.startswith("video/") and len(raw) <= 15 * 1024 * 1024:
                 parts.append(types.Part.from_bytes(data=raw, mime_type=ctype))
         except Exception:
             log.warning("could not fetch room file %s", m.group(0)[:80])
@@ -796,7 +827,24 @@ def start_health_server():
                                 hit = f
                                 break
                     if not hit:
-                        return self._send(404, "file not found")
+                        try:
+                            hit, meta = _fetch_remote(fid)   # الملف ضاع من القرص؟ نجيبه من تليجرام تاني
+                        except Exception as e:
+                            log.warning("file fallback failed %s: %s", fid, str(e)[:120])
+                            return self._send(404, "file not found")
+                        ctype = (meta or {}).get("mime") or "application/octet-stream"
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(hit.stat().st_size))
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.end_headers()
+                        with open(hit, "rb") as fh:
+                            while True:
+                                chunk = fh.read(65536)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                        return
                     import mimetypes
                     ctype = mimetypes.guess_type(hit.name)[0] or "application/octet-stream"
                     self.send_response(200)
