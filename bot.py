@@ -27,6 +27,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -1449,21 +1450,37 @@ def tool_tts_pcm(text, voice="Aoede"):
     return _tts_pcm(text, KEYS.take() or (KEYS.keys[0] if KEYS.keys else None), voice)
 
 
-def _tts_pcm_from_body(body, key):
-    req = urllib.request.Request(
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.5-flash-preview-tts:generateContent",
-        data=json.dumps(body).encode(), headers={"Content-Type": "application/json",
-                                                 "x-goog-api-key": key or ""})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        d = json.loads(r.read())
-    cand = (d.get("candidates") or [{}])[0]
-    part = ((cand.get("content") or {}).get("parts") or [{}])[0]
-    inline = part.get("inlineData") or part.get("inline_data") or {}
-    if not inline.get("data"):
-        reason = cand.get("finishReason") or (d.get("promptFeedback") or {}).get("blockReason")
-        raise RuntimeError(f"tts returned no audio (finishReason={reason})")
-    return base64.b64decode(inline["data"])
+def _tts_pcm_from_body(body, key, tries=3):
+    """نداء TTS مع إعادة محاولة: 429 (حد المعدل) ومحاولات من غير صوت."""
+    last = "unknown"
+    for attempt in range(tries):
+        k = key if attempt == 0 else (KEYS.take() or key)
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            "gemini-2.5-flash-preview-tts:generateContent",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "x-goog-api-key": k or ""})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                d = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            last = f"http {e.code}"
+            if e.code in (429, 500, 503):
+                time.sleep(min(8, 2 + attempt * 3))
+                continue
+            raise RuntimeError(f"tts http {e.code}")
+        cand = (d.get("candidates") or [{}])[0]
+        part = ((cand.get("content") or {}).get("parts") or [{}])[0]
+        inline = part.get("inlineData") or part.get("inline_data") or {}
+        if inline.get("data"):
+            return base64.b64decode(inline["data"])
+        last = cand.get("finishReason") or (d.get("promptFeedback") or {}).get("blockReason") or "unknown"
+        # نص قصير جدًا بيرجع من غير صوت — بنطوّله ونعيد
+        txt = body["contents"][0]["parts"][0]["text"]
+        body = json.loads(json.dumps(body))
+        body["contents"][0]["parts"][0]["text"] = (txt + " " + txt) if len(txt) < 40 else txt + " ."
+        time.sleep(1.5)
+    raise RuntimeError(f"tts returned no audio ({last})")
 
 
 MULTI_RE = re.compile(r"(خمس لغات|٥ لغات|5 لغات|بكل اللغات|بلغات كتير|بخمسة لغات)", re.I)
@@ -1495,6 +1512,7 @@ def tool_tts_multi(line):
     blob = b""
     for _code, t in texts:
         blob += tool_tts_pcm(t) + silence
+        time.sleep(1.2)
     src = UPLOAD_DIR / f"multi_{os.urandom(3).hex()}.pcm"
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(blob)
