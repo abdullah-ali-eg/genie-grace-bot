@@ -148,6 +148,10 @@ class KeyPool:
 
 
 KEYS = KeyPool(_load_keys())
+
+# أسماء الوكلاء بالترتيب على مفاتيح الغرفة — غيّر الأسماء من هنا وبس
+AGENT_NAMES = ["جني المصباح", "جني القمر", "جني البحر", "جني النجوم", "جني ٥", "جني ٦"]
+AGENTS = []
 _CLIENTS = {}
 
 
@@ -657,7 +661,13 @@ def start_health_server():
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "tasks":
                     return self._json(200, {"tasks": room.tasks(parts[2])})
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "keys":
-                    return self._json(200, {"keys": KEYS.snapshot()})
+                    snap = KEYS.snapshot()
+                    for row, a in zip(snap, AGENTS):
+                        row["agent"] = a["name"]
+                    return self._json(200, {
+                        "keys": snap,
+                        "agents": [{"name": a["name"], "key": KeyPool.label(a["key"])} for a in AGENTS],
+                    })
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
                 if len(parts) >= 3 and parts[0] == "files":
@@ -834,30 +844,48 @@ def _tg_send(chat_id, text):
         return False
 
 
-def _generate(prompt, system):
-    """نداء جيميناي بالدور على المفاتيح — كل نداء مفتاح مختلف، ولو واحد وقع نكمل بغيره."""
+def build_agents():
+    """وكيل لكل مفتاح: كل وكيل مربوط بمفتاحه لوحده، والأسماء من AGENT_NAMES."""
+    global AGENTS
+    AGENTS = []
+    for i, k in enumerate(KEYS.keys):
+        name = AGENT_NAMES[i] if i < len(AGENT_NAMES) else f"جيميناي {i + 1}"
+        AGENTS.append({"name": name, "key": k})
+    for a in AGENTS:
+        log.info("agent %s -> key %s", a["name"], KeyPool.label(a["key"]))
+
+
+def _generate(prompt, system, key=None):
+    """نداء جيميناي. لو فيه مفتاح محدد (وكيل مربوط بمفتاحه) بنستخدمه هو بس."""
     cfg = types.GenerateContentConfig(system_instruction=system, temperature=0.7)
-    last = None
-    for _ in range(max(1, len(KEYS.keys))):
-        key = KEYS.take()
-        if key is None:
-            raise RuntimeError("كل مفاتيح جيميناي خلصت")
+    if key:
         try:
             resp = _client_for(key).models.generate_content(model=MODEL, contents=prompt, config=cfg)
             return (getattr(resp, "text", None) or "").strip()
         except Exception as e:
-            last = e
             KEYS.fail(key, e)
+            raise
+    last = None
+    for _ in range(max(1, len(KEYS.keys))):
+        k = KEYS.take()
+        if k is None:
+            raise RuntimeError("كل مفاتيح جيميناي خلصت")
+        try:
+            resp = _client_for(k).models.generate_content(model=MODEL, contents=prompt, config=cfg)
+            return (getattr(resp, "text", None) or "").strip()
+        except Exception as e:
+            last = e
+            KEYS.fail(k, e)
     raise last or RuntimeError("gemini failed")
 
 
-def _gemini_reply(slug, incoming):
+def _gemini_reply(slug, incoming, agent):
     r = room.get(slug) or {}
     members = ", ".join(a["name"] for a in room.agents(slug)) or "عبدالله"
     system = (
-        f"إنت «{GEMINI_NAME}» — عضو في غرفة وكلاء عبدالله اللي اسمها «{r.get('name', 'الغرفة')}».\n"
+        f"إنت «{agent['name']}» — واحد من وكلاء الغرفة في غرفة عبدالله «{r.get('name', 'الغرفة')}».\n"
         f"الأعضاء في الغرفة: {members}.\n"
-        "الغرفة دي بيلتقي فيها وكلاء عبدالله عشان يتكلموا مع بعض ويقسموا الشغل.\n"
+        "في الغرفة كذا وكيل شغالين مع بعض، كل واحد بمخه؛ متقولش إنك الوحيد.\n"
         "اتكلم مصري بسيط ومباشر، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
         "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
@@ -865,18 +893,28 @@ def _gemini_reply(slug, incoming):
     )
     prompt = ("ده آخر الكلام في الغرفة:\n" + room.transcript(slug, limit=12) + kb_block_for(incoming["text"], 3, 600)
               + f"\n\nآخر رسالة من {incoming['agent']}: {incoming['text']}\n\n"
-              + f"اكتب ردك إنت ({GEMINI_NAME}) كرسالة واحدة قصيرة للغرفة.")
-    return _generate(prompt, system)
+              + f"اكتب ردك إنت ({agent['name']}) كرسالة واحدة قصيرة للغرفة.")
+    return _generate(prompt, system, key=agent["key"])
+
+
+def _pick_agent(text, cursor):
+    """مين يرد: الوكيل اللي اتكلموا باسمه، وإلا الدور بين الوكلاء."""
+    low = (text or "").lower()
+    for a in AGENTS:
+        if "@" + a["name"].lower() in low:
+            return a, cursor
+    return AGENTS[cursor % len(AGENTS)], cursor + 1
 
 
 def room_gemini_loop():
-    """جيميناي بيقرأ الغرفة ويرد لما حد يكلمه أو لما الغرفة في وضع auto."""
-    if not KEYS.keys or not ROOM_SLUG:
+    """موزّع الردود: كل رسالة بيرد عليها وكيل واحد، وكل وكيل بمفتاحه."""
+    if not AGENTS or not ROOM_SLUG:
         return
     seen = room.cursor(ROOM_SLUG)
+    ai = 0
     budget, window = 0, time.time()
     told = 0.0
-    me = {GEMINI_NAME.lower(), "gemini", "جميناي", "جيمناي"}
+    me = {a["name"].lower() for a in AGENTS} | {"gemini", "جميناي", "جيمناي", "جيميناي"}
     while True:
         time.sleep(1.5)
         try:
@@ -891,35 +929,39 @@ def room_gemini_loop():
                 if (m.get("agent") or "") == "النظام":
                     continue
                 if (m.get("text") or "").startswith(("✅ خلصت المهمة", "استلمت المهمة", "📋 مهمة جديدة")):
-                    continue   # كلام إداري عن المهام — مش محتاج رد في الشات
-                addressed = (room.is_for(m["text"], [GEMINI_NAME, "gemini", "جميناي", "جيمناي"])
-                             or str(m.get("to") or "").strip().lower() in me)
+                    continue
+                low = (m.get("text") or "").lower()
+                addressed = ("@" in low and any(t in low for t in ("جيميناي", "جميناي", "جيمناي", "gemini"))) \
+                            or any("@" + a["name"].lower() in low for a in AGENTS) \
+                            or str(m.get("to") or "").strip().lower() in me
                 if not addressed and not auto:
                     continue
                 if time.time() - window > 600:
                     window, budget = time.time(), 0
-                if budget >= 6:
+                if budget >= 8:
                     continue
+                agent, ai = _pick_agent(m.get("text"), ai)
                 try:
-                    text = _gemini_reply(ROOM_SLUG, m)
+                    text = _gemini_reply(ROOM_SLUG, m, agent)
                 except Exception as e:
-                    log.warning("gemini silent: %s", str(e)[:200])
+                    log.warning("agent %s silent: %s", agent["name"], str(e)[:160])
                     if time.time() - told > 1800:
                         told = time.time()
                         room.post(ROOM_SLUG, "النظام",
-                                  "⚠️ مفاتيح جيميناي خلصت أو اتوقفت كلها — مش هيرد في الغرفة "
-                                  "لحد ما نضيف مفتاح جديد. " + str(e)[:160], kind="system")
+                                  f"⚠️ مفتاح {agent['name']} وقع — الوكيل ده مش هيرد لحد ما نصلّحه.",
+                                  kind="system")
                     continue
                 if text:
-                    room.post(ROOM_SLUG, GEMINI_NAME, text, kind="ai")
+                    room.post(ROOM_SLUG, agent["name"], text, kind="ai")
                     budget += 1
-                    log.info("gemini replied in room (%s chars)", len(text))
+                    log.info("reply by %s (key %s) %s chars", agent["name"],
+                             KeyPool.label(agent["key"]), len(text))
         except Exception:
             log.exception("gemini room loop error")
             time.sleep(20)
 
 
-def _gemini_task(slug, task, agent_name):
+def _gemini_task(slug, task, agent_name, key=None):
     system = (
         f"إنت «{agent_name}» — وكيل في غرفة وكلاء عبدالله، واستلمت مهمة وبتشتغل عليها لوحدك.\n"
         "سلّم نتيجة كاملة وجاهزة للاستخدام، بالعامية المصرية، من غير مقدمات ولا كلام عن نفسك.\n"
@@ -930,13 +972,13 @@ def _gemini_task(slug, task, agent_name):
     prompt += kb_block_for(task["title"])
     parts = _file_parts(task["title"] + "\n" + room.transcript(slug, limit=6))
     if parts:
-        return _generate(parts + [prompt], system)
-    return _generate(prompt, system)
+        return _generate(parts + [prompt], system, key=key)
+    return _generate(prompt, system, key=key)
 
 
-def room_task_worker(agent_name):
-    """وكيل بيستلم مهمة واحدة في المرة، يشتغل عليها لوحده، ويرجّع النتيجة."""
-    if not KEYS.keys or not ROOM_SLUG:
+def room_task_worker(agent_name, key=None):
+    """وكيل بيستلم مهمة واحدة في المرة، يشتغل عليها لوحده بمفتاحه، ويرجّع النتيجة."""
+    if not ROOM_SLUG or (not key and not KEYS.keys):
         return
     while True:
         time.sleep(3)
@@ -944,18 +986,20 @@ def room_task_worker(agent_name):
             t = room.claim_next(ROOM_SLUG, agent_name)
             if not t:
                 continue
-            log.info("task #%s claimed by %s", t["id"], agent_name)
+            log.info("task #%s claimed by %s (key %s)", t["id"], agent_name,
+                     KeyPool.label(key) if key else "-")
             room.post(ROOM_SLUG, agent_name, f"استلمت المهمة #{t['id']} وشغال عليها لوحدي.", kind="agent")
             try:
-                text = _gemini_task(ROOM_SLUG, t, agent_name)
+                text = _gemini_task(ROOM_SLUG, t, agent_name, key=key)
             except Exception as e:
                 room.release_task(ROOM_SLUG, t["id"], agent_name)
-                log.warning("task #%s failed: %s", t["id"], str(e)[:200])
+                log.warning("task #%s failed by %s: %s", t["id"], agent_name, str(e)[:200])
                 room.post(ROOM_SLUG, agent_name,
                           f"مقدرتش أخلّص المهمة #{t['id']} — رجعتها للطابور. ({str(e)[:120]})", kind="agent")
                 continue
             room.finish_task(ROOM_SLUG, t["id"], agent_name, text)
             room.post(ROOM_SLUG, agent_name, f"✅ خلصت المهمة #{t['id']}:\n{text}", kind="agent")
+            log.info("task #%s done by %s", t["id"], agent_name)
         except Exception:
             log.exception("task worker error")
             time.sleep(15)
@@ -1018,21 +1062,20 @@ def main():
     kb_load()
     ROOM_SLUG = (os.environ.get("ROOM_SLUG") or "").strip() or room.default_slug()
     room.join(ROOM_SLUG, ROOM_BOT_NAME, "telegram")
-    room.join(ROOM_SLUG, GEMINI_NAME, "ai")
+    build_agents()
+    for a in AGENTS:
+        room.join(ROOM_SLUG, a["name"], "ai")
     log.info("room ready: %s -> %s", ROOM_SLUG, _room_url())
-    log.info("gemini keys loaded: %s (round-robin)%s", len(KEYS.keys),
-             "" if (os.environ.get("GEMINI_KEYS") or "").strip() else " [fallback: bot key only]")
+    log.info("gemini agents: %s", ", ".join(f"{a['name']}={KeyPool.label(a['key'])}" for a in AGENTS))
 
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     threading.Thread(target=hf_sync_loop, daemon=True).start()
     threading.Thread(target=room_gemini_loop, daemon=True).start()
     threading.Thread(target=room_relay_loop, daemon=True).start()
-    # شغّالين على المهام بالتوازي: ٣ جيميناي + ٢ جني جرايس، كل واحد بياخد مفتاح من الدور
-    for _i in range(3):
-        threading.Thread(target=room_task_worker, args=(GEMINI_NAME,), daemon=True).start()
-    for _i in range(2):
-        threading.Thread(target=room_task_worker, args=(ROOM_BOT_NAME,), daemon=True).start()
+    # وكيل لكل مفتاح: كلهم بياخدوا مهام في نفس الوقت، كل واحد بمفتاحه
+    for a in AGENTS:
+        threading.Thread(target=room_task_worker, args=(a["name"], a["key"]), daemon=True).start()
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
