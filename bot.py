@@ -319,7 +319,15 @@ def reset_chat(uid):
     CHATS.pop(uid, None)
 
 
+TURNS = {}
+
+
 def ask(uid, text):
+    # بعد ١٢ تبادل بنبدأ جلسة جديدة — التاريخ الطويل بيبطّأ كل رد، والذاكرة الدائمة بتفضل
+    TURNS[uid] = TURNS.get(uid, 0) + 1
+    if TURNS[uid] > 12:
+        reset_chat(uid)
+        TURNS[uid] = 1
     resp = get_chat(uid).send_message(text)
     return (getattr(resp, "text", None) or "").strip()
 
@@ -370,16 +378,27 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
         await msg.reply_text(f"✅ موافقة اتسجلت: {granted[1]}\nبنفذ دلوقتي.")
 
     before = snapshot()
+    ack = await msg.reply_text("⏳ ثانية يا فندم…")   # رد فوري بدل السكات
     await ctx.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+    t0 = time.time()
     try:
-        answer = await asyncio.to_thread(ask, uid, text)
+        answer = await asyncio.wait_for(asyncio.to_thread(ask, uid, text), timeout=45)
+    except asyncio.TimeoutError:
+        log.warning("model call timed out after 45s")
+        reset_chat(uid)
+        await ack.edit_text("الرد خد وقت أطول من المسموح (٤٥ ثانية). ابعت تاني وهجرب من أول وجديد.")
+        return
     except Exception as e:
         log.exception("model call failed")
         reset_chat(uid)
-        await reply_long(msg, engine._explain_error(e))
+        await ack.edit_text(engine._explain_error(e)[:3800])
         return
+    log.info("reply in %.1fs (%s chars)", time.time() - t0, len(answer or ""))
 
-    await reply_long(msg, answer)
+    answer = answer or "…"
+    await ack.edit_text(answer[:3800])
+    for i in range(3800, len(answer), 3800):
+        await msg.reply_text(answer[i:i + 3800])
     for path in new_files(before):
         try:
             with open(path, "rb") as fh:
@@ -744,7 +763,7 @@ def keepalive_loop():
             urllib.request.urlopen(base, timeout=30).read()
         except Exception:
             pass
-        time.sleep(600)
+        time.sleep(300)
 
 
 def _files_state():
@@ -859,7 +878,7 @@ def room_gemini_loop():
     told = 0.0
     me = {GEMINI_NAME.lower(), "gemini", "جميناي", "جيمناي"}
     while True:
-        time.sleep(4)
+        time.sleep(1.5)
         try:
             r = room.get(ROOM_SLUG)
             if not r:
@@ -920,7 +939,7 @@ def room_task_worker(agent_name):
     if not KEYS.keys or not ROOM_SLUG:
         return
     while True:
-        time.sleep(6)
+        time.sleep(3)
         try:
             t = room.claim_next(ROOM_SLUG, agent_name)
             if not t:
