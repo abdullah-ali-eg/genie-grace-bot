@@ -1046,6 +1046,8 @@ def _gemini_reply_stream(slug, incoming, agent):
 GREET_RE = re.compile(
     r"^\s*(تمام|أوك|اوك|ok|شكرا|شكراً|صباح الخير|مساء الخير|مرحبا|مرحباً|أهلا|اهلا|هاي|hi|hello|"
     r"ده|دي|ايوة|أيوه|أيوة|لا|نعم|ماشي|حبيبي|صباح|مساء)\b", re.I)
+STOP_RE = re.compile(r"(اخرس|اخرسوا|اسكت|اسكتوا|بطل|بطلوا|كفاية|كفايه|وقفوا|بلاش كلام|مش عايز كلام|اقفلوا)", re.I)
+GO_RE = re.compile(r"(اتكلم|اتكلموا|اشتغلوا|كمّل|ارجعوا)", re.I)
 HUMAN_AGENTS = {"عبدالله"}
 HUMAN_PREFIX = "💬 من تليجرام"
 
@@ -1068,6 +1070,8 @@ def _worth_reply(text):
         return False
     if GREET_RE.match(t):
         return False
+    if STOP_RE.search(t):
+        return False          # "اخرسوا" مش طلب — مفيش رد
     return True
 
 
@@ -1124,6 +1128,21 @@ def room_gemini_loop():
             auto = bool(r.get("auto"))
             for m in room.messages(ROOM_SLUG, since=seen):
                 seen = m["id"]
+                txt = (m.get("text") or "")
+                if auto and _is_human(m) and len(txt) < 60 and STOP_RE.search(txt):
+                    room.set_auto(ROOM_SLUG, False)
+                    auto = False
+                    room.post(ROOM_SLUG, "النظام", "سكتوا. اكتب «اتكلموا» لما تحب يرجعوا يردوا.", kind="system")
+                    log.info("auto OFF by stop command")
+                    continue
+                if (not auto) and _is_human(m) and len(txt) < 60 and GO_RE.search(txt):
+                    room.set_auto(ROOM_SLUG, True)
+                    auto = True
+                    room.post(ROOM_SLUG, "النظام", "رجعوا يردوا.", kind="system")
+                    log.info("auto ON by go command")
+                    continue
+                if not auto:
+                    continue          # الردود الآلية مقفولة
                 if (m.get("agent") or "").strip().lower() in me:
                     continue
                 if (m.get("agent") or "") == "النظام":
