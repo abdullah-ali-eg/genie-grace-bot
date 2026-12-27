@@ -587,7 +587,10 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             log.warning("tts failed: %s", str(e)[:200])
             if "400" in str(e):
-                await update.message.reply_text("الجملة دي مش هينفع أسجلها. اكتبلي جملة تانية.")
+                log.info("tts refused by google (400) — replied plainly")
+                await update.message.reply_text(
+                    "جوجل رفضت الجملة دي لأن فيها كلام مش مسموح في الصوت. "
+                    "مش عطل عندي — ابعتلي جملة من غير شتايم وأنا أسجلها.")
             else:
                 await update.message.reply_text("مقدرتش أطلع الصوت دلوقتي، هجرب تاني.")
             return
@@ -1209,12 +1212,16 @@ def keepalive_loop():
     if not base:
         return
     base = base.rstrip("/") + "/"
+    n = 0
     while True:
         try:
-            urllib.request.urlopen(base, timeout=30).read()
-        except Exception:
-            pass
-        time.sleep(300)
+            with urllib.request.urlopen(base, timeout=30) as r:
+                code = r.status
+            n += 1
+            log.info("keepalive #%d ok (%s)", n, code)
+        except Exception as e:
+            log.warning("keepalive failed: %s", str(e)[:120])
+        time.sleep(600)
 
 
 def _files_state():
