@@ -391,8 +391,10 @@ def memory_block():
 engine.TOOLS = list(engine.TOOLS) + [remember]
 
 
-def _system_instruction():
-    return engine.SYSTEM_INSTRUCTION + memory_block() + (
+def _system_instruction(agent_name=None):
+    who = (f"\n\nإسمك في الغرفة «{agent_name}» وإنت اللي بترد دلوقتي — عرّف نفسك بالاسم ده "
+           "لو حد سألك إنت مين، ومتقولش إنك بوت أو موديل." if agent_name else "")
+    return engine.SYSTEM_INSTRUCTION + memory_block() + who + (
         "\n\nإنت شغال جوه بوت تليجرام. المستخدم بيبعتلك رسايل نصية أو فويس نوت. "
         "لو جالك تفريغ فويس مكتوب قبله «🎙️»، ده كلامه هو. "
         "أي ملف بتعمله بيتبعت له أوتوماتيك على تليجرام بعد ردك، فقول اسم الملف بس في سطر."
@@ -422,7 +424,7 @@ def get_chat(uid, agent_name=None, key=None):
         CHATS[ck] = cl.chats.create(
             model=MODEL,
             config=types.GenerateContentConfig(
-                system_instruction=_system_instruction(),
+                system_instruction=_system_instruction(agent_name),
                 tools=engine.TOOLS,
                 temperature=0.4,
                 automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=False),
@@ -1953,7 +1955,18 @@ def run_selftest(uid):
 
     # 2) فويس نوت: تفريغ
     def c2():
-        raw, ctype = _media_fetch(_base_url() + "/files/cf81de0c/voice_1798383764.ogg")
+        url = None
+        for m in reversed(room.messages(ROOM_SLUG, since=0)):
+            f = m.get("file") or {}
+            u = (f.get("url") if isinstance(f, dict) else "") or ""
+            if "/voice_" in (m.get("text") or "") + u:
+                mm = re.search(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+", (m.get("text") or "") + " " + u)
+                if mm:
+                    url = mm.group(0)
+                    break
+        if not url:
+            return False, "مفيش فويس نوت محفوظ أختبر عليه"
+        raw, ctype = _media_fetch(url)
         txt = transcribe(raw, "audio/ogg")
         return (len(txt) > 5, f"التفريغ={txt[:90]}")
     case("2 فويس نوت بيتفهم", c2)
