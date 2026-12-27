@@ -149,8 +149,8 @@ class KeyPool:
 
 KEYS = KeyPool(_load_keys())
 
-# أسماء الوكلاء بالترتيب على مفاتيح الغرفة — غيّر الأسماء من هنا وبس
-AGENT_NAMES = ["جني المصباح", "جني القمر", "جني البحر", "جني النجوم", "جني ٥", "جني ٦"]
+# الاسم الوحيد اللي بيظهر في الغرفة — الـ٤ عمال اللي تحت بيشتغلوا بالمفاتيح باسمه
+GEMINI_NAME_VISIBLE = "جني المصباح"
 AGENTS = []
 _CLIENTS = {}
 
@@ -164,7 +164,7 @@ def _client_for(key):
 
 # ============================ الغرفة ============================
 
-GEMINI_NAME = "جيميناي"
+GEMINI_NAME = "جني المصباح"
 ROOM_BOT_NAME = "جني جرايس"
 ROOM_SLUG = ""
 
@@ -666,7 +666,8 @@ def start_health_server():
                         row["agent"] = a["name"]
                     return self._json(200, {
                         "keys": snap,
-                        "agents": [{"name": a["name"], "key": KeyPool.label(a["key"])} for a in AGENTS],
+                        "agents": [{"worker": a.get("worker"), "name": a["name"],
+                                    "key": KeyPool.label(a["key"])} for a in AGENTS],
                     })
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "room" and parts[3] == "agents":
                     return self._json(200, {"agents": room.agents(parts[2])})
@@ -847,12 +848,10 @@ def _tg_send(chat_id, text):
 def build_agents():
     """وكيل لكل مفتاح: كل وكيل مربوط بمفتاحه لوحده، والأسماء من AGENT_NAMES."""
     global AGENTS
-    AGENTS = []
-    for i, k in enumerate(KEYS.keys):
-        name = AGENT_NAMES[i] if i < len(AGENT_NAMES) else f"جيميناي {i + 1}"
-        AGENTS.append({"name": name, "key": k})
+    AGENTS = [{"name": GEMINI_NAME_VISIBLE, "key": k, "worker": i + 1}
+              for i, k in enumerate(KEYS.keys)]
     for a in AGENTS:
-        log.info("agent %s -> key %s", a["name"], KeyPool.label(a["key"]))
+        log.info("worker %s -> key %s (%s)", a["worker"], KeyPool.label(a["key"]), a["name"])
 
 
 def _generate(prompt, system, key=None):
@@ -883,9 +882,9 @@ def _gemini_reply(slug, incoming, agent):
     r = room.get(slug) or {}
     members = ", ".join(a["name"] for a in room.agents(slug)) or "عبدالله"
     system = (
-        f"إنت «{agent['name']}» — واحد من وكلاء الغرفة في غرفة عبدالله «{r.get('name', 'الغرفة')}».\n"
+        f"إنت «{agent['name']}» — وكيل عبدالله في غرفته «{r.get('name', 'الغرفة')}».\n"
         f"الأعضاء في الغرفة: {members}.\n"
-        "في الغرفة كذا وكيل شغالين مع بعض، كل واحد بمخه؛ متقولش إنك الوحيد.\n"
+        "إنت شخص واحد اسمه جني المصباح، وبتشتغل بأكتر من عقل في نفس الوقت من غير ما تشرح ده.\n"
         "اتكلم مصري بسيط ومباشر، من سطر لثلاثة بالكتير، من غير مقدمات ولا تنسيق زايد.\n"
         "لو الرسالة موجهة لك: جاوب أو نفّذ المطلوب في حدود الكلام.\n"
         "لو مش موجهة لك: علّق بجملة تفيد الشغل أو اسأل سؤال واحد مفيد.\n"
@@ -961,9 +960,9 @@ def room_gemini_loop():
             time.sleep(20)
 
 
-def _gemini_task(slug, task, agent_name, key=None):
+def _gemini_task(slug, task, agent_name, key=None, role_prompt=""):
     system = (
-        f"إنت «{agent_name}» — وكيل في غرفة وكلاء عبدالله، واستلمت مهمة وبتشتغل عليها لوحدك.\n"
+        f"إنت «{agent_name}» — وكيل عبدالله في غرفته، واستلمت مهمة وبتشتغل عليها لوحدك.\n"
         "سلّم نتيجة كاملة وجاهزة للاستخدام، بالعامية المصرية، من غير مقدمات ولا كلام عن نفسك.\n"
         "لو المهمة محتاجة خطوات، اعملها كلها واكتب النتيجة النهائية بس."
     )
@@ -976,10 +975,11 @@ def _gemini_task(slug, task, agent_name, key=None):
     return _generate(prompt, system, key=key)
 
 
-def room_task_worker(agent_name, key=None):
-    """وكيل بيستلم مهمة واحدة في المرة، يشتغل عليها لوحده بمفتاحه، ويرجّع النتيجة."""
+def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
+    """وكيل بيستلم مهمة واحدة في المرة من تخصصه (أو مهمة عامة)، يشتغل عليها بمفتاحه."""
     if not ROOM_SLUG or (not key and not KEYS.keys):
         return
+
     while True:
         time.sleep(3)
         try:
@@ -990,7 +990,7 @@ def room_task_worker(agent_name, key=None):
                      KeyPool.label(key) if key else "-")
             room.post(ROOM_SLUG, agent_name, f"استلمت المهمة #{t['id']} وشغال عليها لوحدي.", kind="agent")
             try:
-                text = _gemini_task(ROOM_SLUG, t, agent_name, key=key)
+                text = _gemini_task(ROOM_SLUG, t, agent_name, key=key, role_prompt=role_prompt)
             except Exception as e:
                 room.release_task(ROOM_SLUG, t["id"], agent_name)
                 log.warning("task #%s failed by %s: %s", t["id"], agent_name, str(e)[:200])
@@ -1066,7 +1066,7 @@ def main():
     for a in AGENTS:
         room.join(ROOM_SLUG, a["name"], "ai")
     log.info("room ready: %s -> %s", ROOM_SLUG, _room_url())
-    log.info("gemini agents: %s", ", ".join(f"{a['name']}={KeyPool.label(a['key'])}" for a in AGENTS))
+    log.info("genie workers: %s", ", ".join(f"#{a['worker']}={KeyPool.label(a['key'])}" for a in AGENTS))
 
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
@@ -1075,7 +1075,9 @@ def main():
     threading.Thread(target=room_relay_loop, daemon=True).start()
     # وكيل لكل مفتاح: كلهم بياخدوا مهام في نفس الوقت، كل واحد بمفتاحه
     for a in AGENTS:
-        threading.Thread(target=room_task_worker, args=(a["name"], a["key"]), daemon=True).start()
+        threading.Thread(target=room_task_worker,
+                         args=(a["name"], a["key"], a.get("role"), a.get("prompt", "")),
+                         daemon=True).start()
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))

@@ -236,15 +236,23 @@ def add_task(slug, text, by="عبدالله"):
     return task
 
 
-def claim_next(slug, agent):
-    """أول مهمة مفتوحة تتقفل على الوكيل ده (ذري)."""
+def claim_next(slug, agent, want=None):
+    """أول مهمة مفتوحة تناسب الوكيل ده تتقفل عليه (ذري). want: دالة(title)->bool."""
     with _LOCK:
         data = _load()
         r = data["rooms"].get(slug)
         if not r:
             return None
         for t in r.setdefault("tasks", []):
-            if t.get("status") == "open":
+            if t.get("status") != "open":
+                continue
+            if want is not None:
+                try:
+                    if not want(t.get("title") or ""):
+                        continue
+                except Exception:
+                    pass
+            if True:
                 t["status"] = "claimed"
                 t["owner"] = (agent or "").strip()[:40]
                 t["updated"] = _now()
