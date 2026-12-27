@@ -574,7 +574,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             log.warning("tts multi failed: %s", str(e)[:200])
             await update.message.reply_text("مقدرتش أطلع الريكورد بخمس لغات دلوقتي.")
             return
-    if TTS_RE.search(text):
+    if TTS_RE.search(text) or SING_RE.search(text):
         try:
             ok, n, line = await asyncio.to_thread(_tts_send, text, update.effective_user.id)
             room.post(ROOM_SLUG, ROOM_BOT_NAME, f"🎙️ ريكورد بصوتي: «{line}»", kind="telegram")
@@ -1773,6 +1773,8 @@ def _tts_send(text, uid, voice="Aoede"):
 
 
 TTS_RE = re.compile(r"(سمعني|سمّعني|بصوت|صوتك|بصوتك|فويس نوت|ريكورد|تسجيل|سجلي|سجل لي|صوتها|اغني|غنّي|قولها لي)", re.I)
+# «غني» من غير شدّة كانت بتفوت من غير صوت — بنمسكها لوحدها
+SING_RE = re.compile(r"(^|[\s،.!؟])(غني|غنى|غنّي|اغني|أغني|غنيلي|غنيله|غنيلنا)([\s،.!؟]|$)", re.I)
 
 
 def _tg_send_voice(uid, ogg, caption=""):
@@ -1816,12 +1818,14 @@ def _say_text(text):
             "إنت بتستخرج الجملة المطلوب تسجيلها بالحرف. مفيش شرح ولا مقدمات.",
             key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
         out = (out or "").strip().strip("«\"")
-        if out and len(out) <= 300:
+        if out and len(out) <= 300 and not (len(out) < 14 and SING_RE.search(out)):
             return out
     except Exception:
         log.warning("say_text model failed", exc_info=True)
     t = REQ_WORDS.sub(" ", raw)
     t = re.sub(r"\s{2,}", " ", t).strip(" .،:-/")
+    if len(t) < 14 and SING_RE.search(t):
+        return "بحبك يا عبد الله"
     return t or raw
 
 
