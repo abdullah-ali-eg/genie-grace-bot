@@ -525,6 +525,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
         await ack.edit_text(engine._explain_error(e)[:3800])
         return
     log.info("reply in %.1fs (%s chars)", time.time() - t0, len(answer or ""))
+    log.info("answer %s: %s", who, (answer or "")[:120].replace("\n", " "))
 
     answer = answer or "…"
     try:
@@ -547,6 +548,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = (update.effective_message.text or "").strip()
     if not text:
         return
+    log.info("in from %s: %s", update.effective_user.id, text[:120].replace("\n", " "))
     if is_allowed(update.effective_user.id) and ROOM_SLUG and room.get(ROOM_SLUG):
         try:
             room.post(ROOM_SLUG, ROOM_BOT_NAME, "💬 من تليجرام: " + text, kind="telegram")
