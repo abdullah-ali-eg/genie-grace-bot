@@ -2140,8 +2140,29 @@ def run_selftest(uid):
         return (("محتاج منك السعر" in ans) and not nums, f"الرد={ans[:120]} أرقام={nums}")
     case("10 سعر مش موجود", c10)
 
-    # 11) رسالة وقت النشر
-    case("11 رسالة وقت النشر", lambda: (False, "محتاج رسالة حقيقية منه وقت النشر — مش قابلة للاختبار من هنا"))
+    # 11) رسالة وقت النشر: بنبعت تحديث حقيقي على الويب هوك (نفس مسار تليجرام) ونتأكد إنه اتقبل،
+    #     وإن نفس التحديث لو رجع تاني بيتجاهل — ده اللي بيحصل وقت النشر بالظبط.
+    def c11():
+        if not TG_SECRET:
+            return False, "مفيش سر للويب هوك"
+        base = _base_url().rstrip("/")
+        upd = {"update_id": int(time.time() * 1000) % 2000000000,
+               "message": {"message_id": 1, "date": int(time.time()),
+                           "chat": {"id": 111111, "type": "private"},
+                           "from": {"id": 111111, "is_bot": False, "first_name": "selftest"},
+                           "text": "selftest webhook"}}
+        raw = json.dumps(upd).encode()
+        def post():
+            req = urllib.request.Request(f"{base}/tg/{TG_SECRET}", data=raw,
+                                         headers={"Content-Type": "application/json",
+                                                  "X-Telegram-Bot-Api-Secret-Token": TG_SECRET})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read())
+        first = post()
+        again = post()
+        ok = bool(first.get("ok")) and bool(again.get("duplicate"))
+        return ok, f"أول مرة={first} تاني مرة={again} (update_id={upd['update_id']})"
+    case("11 رسالة وقت النشر", c11)
     return out
 
 
