@@ -1503,22 +1503,21 @@ def _translate_line(line):
 
 
 def tool_tts_multi(line):
-    """ريكورد واحد: الجملة بخمس لغات (عربي/إنجليزي/ألماني/إيطالي/بولندي)."""
+    """ريكورد واحد بخمس لغات — نداء TTS واحد بالنص الكامل (أسرع وأثبت من ٥ نداءات)."""
     tr = _translate_line(line)
-    texts = [("ar", line)] + [(k, tr[k]) for k in ("en", "de", "it", "pl") if tr.get(k)]
-    if len(texts) < 5:
-        raise RuntimeError("ترجمة ناقصة: " + ",".join(k for k, v in tr.items() if not v))
-    silence = b"\x00\x00" * int(24000 * 0.35)
-    blob = b""
-    for _code, t in texts:
-        blob += tool_tts_pcm(t) + silence
-        time.sleep(1.2)
+    missing = [k for k in ("en", "de", "it", "pl") if not tr.get(k)]
+    if missing:
+        raise RuntimeError("ترجمة ناقصة: " + ",".join(missing))
+    parts = [line, tr["en"], tr["de"], tr["it"], tr["pl"]]
+    text = " . ".join(p.strip().rstrip(".") for p in parts) + " ."
+    pcm = tool_tts_pcm(text)
     src = UPLOAD_DIR / f"multi_{os.urandom(3).hex()}.pcm"
     src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_bytes(blob)
+    src.write_bytes(pcm)
     out = src.with_suffix(".ogg")
     _run(["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000",
           "-ac", "1", "-i", str(src), "-c:a", "libopus", "-b:a", "48k", str(out)])
+    log.info("METRIC stage=tts_multi_onecall chars=%d", len(text))
     return out.read_bytes()
 
 
