@@ -1953,22 +1953,11 @@ def run_selftest(uid):
                 f"الاسم={who} | الرد={ans[:80]}")
     case("1 رد نصي باسم الوكيل", c1)
 
-    # 2) فويس نوت: تفريغ
+    # 2) فويس نوت: تفريغ (اختبار دائري: نولّد صوت ونفرّغه)
     def c2():
-        url = None
-        for m in reversed(room.messages(ROOM_SLUG, since=0)):
-            f = m.get("file") or {}
-            u = (f.get("url") if isinstance(f, dict) else "") or ""
-            if "/voice_" in (m.get("text") or "") + u:
-                mm = re.search(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+", (m.get("text") or "") + " " + u)
-                if mm:
-                    url = mm.group(0)
-                    break
-        if not url:
-            return False, "مفيش فويس نوت محفوظ أختبر عليه"
-        raw, ctype = _media_fetch(url)
-        txt = transcribe(raw, "audio/ogg")
-        return (len(txt) > 5, f"التفريغ={txt[:90]}")
+        ogg = tool_tts("بحبك يا كريم")
+        txt = transcribe(ogg, "audio/ogg")
+        return (len(txt) > 3 and any(ch.isalpha() for ch in txt), f"التفريغ={txt[:90]}")
     case("2 فويس نوت بيتفهم", c2)
 
     # 3) ريكورد بخمس لغات
