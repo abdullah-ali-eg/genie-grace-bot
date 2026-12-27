@@ -1609,10 +1609,25 @@ def tool_tts_pcm(text, voice="Aoede"):
     return _tts_pcm(text, KEYS.take() or (KEYS.keys[0] if KEYS.keys else None), voice)
 
 
-def _tts_pcm_from_body(body, key, tries=3):
+_TTS_LOCK = threading.Lock()
+_TTS_LAST = [0.0]
+TTS_MIN_GAP = 5.0
+
+
+def _tts_wait():
+    """بنمنع طلبات الصوت المتلزقة — حد المعدل عند جوجل بيدينا 429 لو بعتنا كتير ورا بعض."""
+    with _TTS_LOCK:
+        gap = time.time() - _TTS_LAST[0]
+        if gap < TTS_MIN_GAP:
+            time.sleep(TTS_MIN_GAP - gap)
+        _TTS_LAST[0] = time.time()
+
+
+def _tts_pcm_from_body(body, key, tries=4):
     """نداء TTS مع إعادة محاولة: 429 (حد المعدل) ومحاولات من غير صوت."""
     last = "unknown"
     for attempt in range(tries):
+        _tts_wait()
         k = key if attempt == 0 else (KEYS.take() or key)
         req = urllib.request.Request(
             "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -1625,7 +1640,7 @@ def _tts_pcm_from_body(body, key, tries=3):
         except urllib.error.HTTPError as e:
             last = f"http {e.code}"
             if e.code in (429, 500, 503):
-                time.sleep(min(8, 2 + attempt * 3))
+                time.sleep(6 + attempt * 8)
                 continue
             raise RuntimeError(f"tts http {e.code}")
         cand = (d.get("candidates") or [{}])[0]
