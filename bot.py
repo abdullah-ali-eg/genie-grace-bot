@@ -896,8 +896,12 @@ def start_health_server():
                         return self._json(200, room.join(slug, body.get("agent") or "",
                                                          body.get("kind") or "agent") or {})
                     if action == "task":
-                        t = room.add_task(slug, body.get("text") or "",
-                                          by=body.get("agent") or "عبدالله")
+                        txt = (body.get("text") or "").strip()
+                        if not txt:
+                            return self._json(400, {"error": "text is required"})
+                        who = body.get("agent") or "عبدالله"
+                        room.post(slug, who, txt, kind="owner")   # المهمة لازم يكون وراها رسالة منه
+                        t = room.add_task(slug, txt, by=who)
                         if not t:
                             return self._json(400, {"error": "text is required"})
                         return self._json(200, {"ok": True, "task": t})
@@ -1455,11 +1459,8 @@ def main():
     threading.Thread(target=hf_sync_loop, daemon=True).start()
     threading.Thread(target=room_gemini_loop, daemon=True).start()
     threading.Thread(target=room_relay_loop, daemon=True).start()
-    # وكيل لكل مفتاح: كلهم بياخدوا مهام في نفس الوقت، كل واحد بمفتاحه
-    for a in AGENTS:
-        threading.Thread(target=room_task_worker,
-                         args=(a["name"], a["key"], a.get("role"), a.get("prompt", "")),
-                         daemon=True).start()
+    # مفيش طابور مهام مستقل: مفيش شغل يبدأ من غير رسالة منه، والكتم بيوقف كل حاجة
+    log.info("task workers: disabled (no queue; work only starts from his message)")
 
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))

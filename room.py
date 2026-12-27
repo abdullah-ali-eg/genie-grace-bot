@@ -344,6 +344,8 @@ def finish_task(slug, tid, agent, result):
             return None
         for t in r.get("tasks", []):
             if int(t.get("id") or 0) == tid:
+                if t.get("status") != "claimed":
+                    return None          # اتلغت أو اتقفلت قبل كده — مفيش ناتج يتنشر
                 t["status"] = "done"
                 t["owner"] = t.get("owner") or (agent or "").strip()[:40]
                 t["result"] = (result or "")[:6000]
