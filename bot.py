@@ -2086,11 +2086,20 @@ def tool_make_reel(url: str, seconds: int = 15, start: float = 0.0, vertical: bo
     vf = ("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
           if vertical else "scale=-2:1280")
     # إعدادات خفيفة: الخطة المجانية ٥١٢ ميجا ونواة واحدة — ١٠٨٠p كان بيقتل العملية
-    _run(["nice", "-n", "19", "ffmpeg", "-y", "-nostdin", "-loglevel", "error",
-          "-ss", str(start), "-i", str(src), "-t", str(int(seconds)), "-vf", vf,
-          "-c:v", "libx264", "-crf", "26", "-preset", "ultrafast", "-threads", "1",
-          "-filter_threads", "1", "-x264-params", "rc-lookahead=0:sync-lookahead=0",
-          "-c:a", "aac", "-b:a", "96k", str(out)])
+    log.info("METRIC stage=reel_start src_bytes=%d seconds=%s vf=%s", len(raw), seconds, vf)
+    cmd = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error",
+           "-ss", str(start), "-i", str(src), "-t", str(int(seconds)), "-vf", vf,
+           "-c:v", "libx264", "-crf", "26", "-preset", "ultrafast", "-threads", "1",
+           "-filter_threads", "1", "-c:a", "aac", "-b:a", "96k", str(out)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=180)
+    except Exception as e:
+        log.warning("reel ffmpeg could not start: %s", str(e)[:200])
+        raise
+    if r.returncode != 0 or not out.exists():
+        err = (r.stderr or b"").decode("utf-8", "ignore")[-300:]
+        log.warning("reel ffmpeg failed rc=%s err=%s", r.returncode, err)
+        raise RuntimeError(f"ffmpeg rc={r.returncode}: {err[:200]}")
     data = out.read_bytes()
     log.info("METRIC stage=reel bytes=%d seconds=%s start=%s path=%s", len(data), seconds, start, out.name)
     return {"url": _save_out(data, "reel.mp4"), "path": str(out), "bytes": len(data),
