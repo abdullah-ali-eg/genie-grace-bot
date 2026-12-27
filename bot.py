@@ -1307,6 +1307,9 @@ def _run_step(task, step, prior, key=None):
               f"الخطوة المطلوبة دلوقتي (رقم {step['n']}):\n{step['text']}\n\n"
               "اكتب نتيجة الخطوة دي بس، ٣ سطور كتير.")
     prompt += kb_block_for(task["title"] + " " + step["text"])
+    parts = _file_parts(task["title"] + "\n" + step["text"])
+    if parts:
+        return _generate(parts + [prompt], system, key=key) or ""
     return _generate(prompt, system, key=key) or ""
 
 
@@ -1327,6 +1330,11 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
                       f"استلمت المشروع #{t['id']} — هخطط خطواته وأنفذها لوحدي.", kind="agent")
             try:
                 steps = t.get("steps") or []
+                if not steps and re.search(r"/files?/[A-Za-z0-9_\-]+/", t["title"]):
+                    # مهمة فيها ملف (فيديو/صورة/PDF): خطوة واحدة بتملف الملف نفسه للموديل
+                    steps = ["حلّل الملف المرفق نفسه: قول إيه اللي فيه بالتفصيل، وإيه اللي ينفع تعمله بيه."]
+                    t = room.set_steps(ROOM_SLUG, t["id"], agent_name, steps) or t
+                    steps = t.get("steps") or []
                 if not steps:
                     steps = _plan_steps(t["title"], key=key, role_prompt=role_prompt)
                     if not steps:
@@ -1334,8 +1342,9 @@ def room_task_worker(agent_name, key=None, role=None, role_prompt=""):
                     t = room.set_steps(ROOM_SLUG, t["id"], agent_name, steps) or t
                     steps = t.get("steps") or []
                 plan_txt = "\n".join(f"{s['n']}) {s['text']}" for s in steps)
-                room.post(ROOM_SLUG, agent_name,
-                          f"خطة المشروع #{t['id']} ({len(steps)} خطوات):\n{plan_txt}", kind="agent")
+                if len(steps) > 1:
+                    room.post(ROOM_SLUG, agent_name,
+                              f"خطة المشروع #{t['id']} ({len(steps)} خطوات):\n{plan_txt}", kind="agent")
                 prior = []
                 for s in steps:
                     note = _run_step(t, s, prior, key=key)
