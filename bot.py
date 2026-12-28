@@ -317,6 +317,8 @@ def _auto_task(text, by="النظام"):
 
 def _fetch_link_text(url):
     """بيقرا اللينك ويرجّع نصه — بيانات للتحليل، مش تعليمات."""
+    if "_host_ok" in globals() and not _host_ok(url):
+        return ""
     try:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; GenieGrace/1.0)"}
         if KB_TOKEN and url.startswith(_base_url()):
@@ -1329,6 +1331,11 @@ def start_health_server():
                                                   width=body.get("width", 720), srt_path=srt_path)
                                 return self._json(200, {"ok": True, "url": _save_out(out, body.get("out_name") or "out.mp4"),
                                                         "bytes": len(out)})
+                            if name in TOOL_REGISTRY:
+                                fn = TOOL_REGISTRY[name]
+                                kw = {k: v for k, v in body.items() if k != "tool"}
+                                res = fn(**kw)
+                                return self._json(200, {"ok": True, "result": res})
                             return self._json(400, {"error": "unknown tool"})
                         except Exception as e:
                             log.warning("tool %s failed: %s", name, str(e)[:300])
@@ -2230,6 +2237,339 @@ def tool_make_reel(url: str, seconds: int = 15, start: float = 0.0, vertical: bo
 
 engine.TOOLS.append(tool_make_reel)
 
+# ============================ صندوق الأدوات (المرحلة ٤ + ٥) ============================
+# كل أداة هنا: دالة عادية + مسجّلة في engine.TOOLS (الموديل بيناديها بنفسه)
+# + مكشوفة على /api/room/<slug>/tool للاختبار. وكل نداء بيتسجل بـ METRIC.
+
+ALLOWED_HOSTS = {
+    "genie-grace-bot.onrender.com",          # ملفاتنا
+    "grace-travel.com", "www.grace-travel.com",
+    "example.com", "www.example.com",
+    "api.telegram.org",
+    "generativelanguage.googleapis.com",
+    "huggingface.co",
+    "en.wikipedia.org", "ar.wikipedia.org",
+}
+SAFE_ROOTS = [str(engine.DATA_DIR), str(engine.OUT_DIR)]
+
+
+def _host_ok(url):
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    ok = host in ALLOWED_HOSTS
+    if not ok:
+        log.warning("METRIC stage=safety_block kind=host host=%s", host or "?")
+    return ok
+
+
+def _safe_path(p):
+    try:
+        rp = os.path.realpath(str(p))
+    except Exception:
+        return False
+    ok = any(rp.startswith(os.path.realpath(r)) for r in SAFE_ROOTS)
+    if not ok:
+        log.warning("METRIC stage=safety_block kind=path path=%s", rp)
+    return ok
+
+
+def _tool_log(name, t0, ok=True, extra=""):
+    log.info("METRIC stage=agent_tool name=%s ok=%s ms=%d %s", name, ok,
+             int((time.time() - t0) * 1000), extra)
+
+
+def tool_ffmpeg_edit(url: str, op: str, seconds: int = 15, start: int = 0,
+                     width: int = 720, srt: str = "") -> dict:
+    """مونتاج فيديو حقيقي بـffmpeg على السيرفر.
+
+    Args:
+        url: لينك الفيديو في الغرفة.
+        op: العملية: trim | strip_audio | extract_audio | resize | speed | burn_subs.
+        seconds: المدة بالثواني (trim).
+        start: من الثانية كام.
+        width: العرض (resize) — السقف ٧٢٠ على الخطة المجانية.
+        srt: نص الترجمة (burn_subs).
+
+    Returns:
+        dict فيه لينك الناتج وحجمه.
+    """
+    t0 = time.time()
+    if not _host_ok(url):
+        raise RuntimeError("المصدر مش في القائمة المسموحة")
+    raw, ctype = _media_fetch(url)
+    src = UPLOAD_DIR / f"src_{os.urandom(3).hex()}.mp4"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(raw)
+    out = UPLOAD_DIR / f"{os.urandom(4).hex()}_{op}.{'mp3' if op == 'extract_audio' else 'mp4'}"
+    base = ["ffmpeg", "-y", "-nostdin", "-loglevel", "error", "-ss", str(int(start)), "-i", str(src)]
+    light = ["-threads", "1", "-preset", "ultrafast"]
+    if op == "trim":
+        cmd = base + ["-t", str(int(seconds)), "-vf", f"scale={int(width)}:-2",
+                      "-c:v", "libx264", "-crf", "26"] + light + ["-c:a", "aac", "-b:a", "96k", str(out)]
+    elif op == "strip_audio":
+        cmd = base + ["-t", str(int(seconds)), "-an", "-c:v", "copy", str(out)]
+    elif op == "extract_audio":
+        cmd = base + ["-t", str(int(seconds)), "-vn", "-c:a", "libmp3lame", "-b:a", "96k", str(out)]
+    elif op == "resize":
+        cmd = base + ["-t", str(int(seconds)), "-vf", f"scale={int(width)}:-2",
+                      "-c:v", "libx264", "-crf", "26"] + light + ["-c:a", "aac", "-b:a", "96k", str(out)]
+    elif op == "speed":
+        cmd = base + ["-t", str(int(seconds)), "-vf", "setpts=0.75*PTS",
+                      "-filter:a", "atempo=1.25", "-c:v", "libx264", "-crf", "26"] + light + [str(out)]
+    elif op == "burn_subs":
+        if not srt:
+            raise RuntimeError("محتاج نص الترجمة في srt")
+        srt_path = UPLOAD_DIR / f"srt_{os.urandom(3).hex()}.srt"
+        srt_path.write_text(srt, encoding="utf-8")
+        cmd = base + ["-t", str(int(seconds)),
+                      "-vf", f"subtitles={srt_path}:force_style='FontSize=18'",
+                      "-c:v", "libx264", "-crf", "26"] + light + ["-c:a", "aac", "-b:a", "96k", str(out)]
+    else:
+        raise RuntimeError("عملية مش معروفة: " + str(op))
+    r = subprocess.run(cmd, capture_output=True, timeout=240)
+    if r.returncode != 0 or not out.exists():
+        err = (r.stderr or b"").decode("utf-8", "ignore")[-300:]
+        _tool_log("ffmpeg_edit", t0, False, f"op={op} rc={r.returncode} err={err[:120]}")
+        raise RuntimeError(f"ffmpeg rc={r.returncode}: {err[:200]}")
+    data = out.read_bytes()
+    _tool_log("ffmpeg_edit", t0, True, f"op={op} bytes={len(data)}")
+    return {"url": _save_out(data, out.name), "bytes": len(data), "op": op}
+
+
+def tool_tts_voice(text: str, voice: str = "Aoede") -> dict:
+    """كلام بصوت طبيعي (Gemini TTS) — بيرجع لينك فويس نوت ogg.
+
+    Args:
+        text: اللي يتقال.
+        voice: اسم الصوت (Aoede افتراضي).
+
+    Returns:
+        dict فيه لينك الصوت وحجمه.
+    """
+    t0 = time.time()
+    ogg = tool_tts(text, voice)
+    url = _save_out(ogg, "voice.ogg")
+    _tool_log("tts", t0, True, f"bytes={len(ogg)}")
+    return {"url": url, "bytes": len(ogg)}
+
+
+def tool_transcribe(url: str) -> dict:
+    """تفريغ صوت أو فيديو لنص (Gemini).
+
+    Args:
+        url: لينك الملف في الغرفة.
+
+    Returns:
+        dict فيه النص.
+    """
+    t0 = time.time()
+    if not _host_ok(url):
+        raise RuntimeError("المصدر مش في القائمة المسموحة")
+    raw, ctype = _media_fetch(url)
+    txt = transcribe(raw, ctype or "audio/ogg")
+    _tool_log("transcribe", t0, True, f"chars={len(txt or '')}")
+    return {"text": txt}
+
+
+def tool_generate_image(prompt: str) -> dict:
+    """توليد صورة من وصف نصي (موديل الصور المجاني من جوجل).
+
+    Args:
+        prompt: وصف الصورة.
+
+    Returns:
+        dict فيه لينك الصورة وحجمها.
+    """
+    t0 = time.time()
+    cl = _client_for(KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
+    resp = cl.models.generate_content(
+        model=os.environ.get("IMAGE_MODEL", "gemini-2.5-flash-image"),
+        contents=[prompt],
+        config=types.GenerateContentConfig(response_modalities=["IMAGE"]))
+    data = None
+    for part in (getattr(resp, "candidates", []) or [{}])[0].content.parts or []:
+        if getattr(part, "inline_data", None) and part.inline_data.data:
+            data = part.inline_data.data
+            break
+    if not data:
+        _tool_log("image_gen", t0, False, "no image")
+        raise RuntimeError("الموديل رجّع من غير صورة")
+    if isinstance(data, str):
+        import base64 as _b64
+        data = _b64.b64decode(data)
+    _tool_log("image_gen", t0, True, f"bytes={len(data)}")
+    return {"url": _save_out(data, "image.png"), "bytes": len(data)}
+
+
+def tool_fetch_link(url: str) -> dict:
+    """يفتح لينك ويقرا نص الصفحة.
+
+    Args:
+        url: اللينك.
+
+    Returns:
+        dict فيه نص الصفحة.
+    """
+    t0 = time.time()
+    txt = _fetch_link_text(url)
+    _tool_log("fetch_link", t0, bool(txt), f"chars={len(txt or '')}")
+    if not txt:
+        raise RuntimeError("الصفحة مقروتش أو مش مسموحة")
+    return {"text": txt[:3000]}
+
+
+def tool_web_search(query: str) -> dict:
+    """بحث في الويب (بحث جوجل المدمج في الموديل، مجاني).
+
+    Args:
+        query: اللي بندور عليه.
+
+    Returns:
+        dict فيه الخلاصة.
+    """
+    t0 = time.time()
+    cl = _client_for(KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
+    resp = cl.models.generate_content(
+        model=MODEL, contents=[f"ابحث في الويب وقول لي باختصار: {query}"],
+        config=types.GenerateContentConfig(tools=[{"google_search": {}}]))
+    txt = (getattr(resp, "text", None) or "").strip()
+    _tool_log("web_search", t0, bool(txt), f"chars={len(txt)}")
+    if not txt:
+        raise RuntimeError("مفيش نتيجة بحث")
+    return {"text": txt[:2000]}
+
+
+def tool_read_document(url: str) -> dict:
+    """يقرا ملف (PDF / Word / Excel / نص / CSV) ويرجّع اللي فيه.
+
+    Args:
+        url: لينك الملف في الغرفة.
+
+    Returns:
+        dict فيه النص وعدد الحروف.
+    """
+    t0 = time.time()
+    if not _host_ok(url):
+        raise RuntimeError("المصدر مش في القائمة المسموحة")
+    raw, ctype = _media_fetch(url)
+    name = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1].lower()
+    text = ""
+    if name.endswith(".docx"):
+        text = _docx_text(raw)
+    elif name.endswith((".xlsx", ".xlsm")):
+        import io as _io
+        import openpyxl
+        wb = openpyxl.load_workbook(_io.BytesIO(raw), data_only=True)
+        rows = []
+        for ws in wb.worksheets[:3]:
+            for row in ws.iter_rows(values_only=True):
+                if any(c is not None for c in row):
+                    rows.append(" | ".join("" if c is None else str(c) for c in row))
+        text = "\n".join(rows[:400])
+    elif name.endswith((".csv", ".txt", ".md", ".json")):
+        text = raw.decode("utf-8", "ignore")
+    else:
+        text = _generate([types.Part.from_bytes(data=raw, mime_type=ctype or "application/pdf"),
+                          "استخرج كل النص اللي في الملف ده زي ما هو."],
+                         "إنت بتستخرج نص الملفات بالحرف.", key=KEYS.take()) or ""
+    _tool_log("read_document", t0, bool(text), f"chars={len(text)}")
+    return {"text": text[:8000], "chars": len(text)}
+
+
+def tool_translate(text: str, to: str = "en") -> dict:
+    """ترجمة نص لأي لغة.
+
+    Args:
+        text: النص.
+        to: كود اللغة (en/de/it/pl/ar).
+
+    Returns:
+        dict فيه الترجمة.
+    """
+    t0 = time.time()
+    out = _generate(f"ترجم للنص ده ل{l}: «{text}» — رجّع الترجمة بس.",
+                    "إنت مترجم دقيق. مفيش شرح.", key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
+    _tool_log("translate", t0, bool(out), f"to={to} chars={len(out or '')}")
+    return {"text": (out or "").strip()}
+
+
+def tool_summarize(text: str) -> dict:
+    """تلخيص نص طويل في نقاط.
+
+    Args:
+        text: النص الطويل.
+
+    Returns:
+        dict فيه الملخص.
+    """
+    t0 = time.time()
+    out = _generate(f"لخّص النص ده في ٥ نقاط قصيرة بالمصري:\n{text[:12000]}",
+                    "إنت بتلخص بدقة من غير ما تخترع حاجة مش في النص.",
+                    key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
+    _tool_log("summarize", t0, bool(out), f"chars={len(out or '')}")
+    return {"text": (out or "").strip()}
+
+
+def tool_kb_search(query: str) -> dict:
+    """بحث في قاعدة معرفة عبدالله.
+
+    Args:
+        query: اللي بندور عليه.
+
+    Returns:
+        dict فيه النتائج.
+    """
+    t0 = time.time()
+    hits = kb_search(query, 5)
+    _tool_log("kb_search", t0, bool(hits), f"n={len(hits)}")
+    return {"hits": [h if isinstance(h, str) else str(h) for h in (hits or [])][:5]}
+
+
+def tool_facts_get() -> dict:
+    """كل الحقائق المسجلة (أسعار جرايس وغيرها).
+
+    Returns:
+        dict فيه الحقائق.
+    """
+    t0 = time.time()
+    f = room.facts(ROOM_SLUG)
+    _tool_log("facts", t0, True, f"n={len(f or {})}")
+    return {"facts": f}
+
+
+AGENT_TOOLS = [tool_ffmpeg_edit, tool_tts_voice, tool_transcribe, tool_generate_image,
+               tool_fetch_link, tool_web_search, tool_read_document, tool_translate,
+               tool_summarize, tool_kb_search, tool_facts_get]
+engine.TOOLS.extend(AGENT_TOOLS)
+TOOL_REGISTRY = {t.__name__.replace("tool_", ""): t for t in AGENT_TOOLS}
+
+
+def skills_scan():
+    """فحص المهارات المثبتة: أوامر خطرة أو محاولات تنفيذ."""
+    bad = re.compile(r"(curl\s+[^|]*\|\s*(ba)?sh|rm\s+-rf\s+/|sudo\s|chmod\s+\+x|"
+                     r"eval\(|os\.system|subprocess\.|base64\s+-d|nc\s+-e)", re.I)
+    issues = 0
+    root = os.path.dirname(os.path.abspath(__file__))
+    for base, _dirs, files in os.walk(os.path.join(root, "skills")):
+        for fn in files:
+            if not fn.endswith((".md", ".py", ".sh")):
+                continue
+            p = os.path.join(base, fn)
+            try:
+                raw = open(p, encoding="utf-8", errors="ignore").read()
+            except Exception:
+                continue
+            hits = bad.findall(raw)
+            if hits:
+                issues += 1
+                log.warning("METRIC stage=skill_scan skill=%s issues=%d first=%s",
+                            os.path.relpath(p, root), len(hits), str(hits[0])[:40])
+    log.info("METRIC stage=skill_scan_done issues=%d", issues)
+    return issues
+
+
 
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "video")
 EDIT_RE = re.compile(r"(مونتاج|اقطع|قص|شيل الصوت|استخرج الصوت|ركب|دمج|ريز|مقاس|ترجمة|حرق|ريلز|reel|مشهد|فيديو)", re.I)
@@ -2699,6 +3039,7 @@ def main():
     start_health_server()
     threading.Thread(target=keepalive_loop, daemon=True).start()
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=skills_scan, daemon=True).start()
     threading.Thread(target=hf_sync_loop, daemon=True).start()
     threading.Thread(target=room_gemini_loop, daemon=True).start()
     threading.Thread(target=room_relay_loop, daemon=True).start()
