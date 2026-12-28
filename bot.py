@@ -2275,6 +2275,17 @@ def _safe_path(p):
     return ok
 
 
+def _mime_of(name, fallback="application/octet-stream"):
+    n = (name or "").lower()
+    for ext, mime in ((".ogg", "audio/ogg"), (".mp3", "audio/mpeg"), (".m4a", "audio/mp4"),
+                      (".wav", "audio/wav"), (".mp4", "video/mp4"), (".mov", "video/quicktime"),
+                      (".pdf", "application/pdf"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"),
+                      (".png", "image/png"), (".webp", "image/webp")):
+        if n.endswith(ext):
+            return mime
+    return fallback
+
+
 def _tool_log(name, t0, ok=True, extra=""):
     log.info("METRIC stage=agent_tool name=%s ok=%s ms=%d %s", name, ok,
              int((time.time() - t0) * 1000), extra)
@@ -2368,7 +2379,9 @@ def tool_transcribe(url: str) -> dict:
     if not _host_ok(url):
         raise RuntimeError("المصدر مش في القائمة المسموحة")
     raw, ctype = _media_fetch(url)
-    txt = transcribe(raw, ctype or "audio/ogg")
+    if not ctype or ctype == "application/octet-stream":
+        ctype = _mime_of(url)
+    txt = transcribe(raw, ctype)
     _tool_log("transcribe", t0, True, f"chars={len(txt or '')}")
     return {"text": txt}
 
@@ -2441,20 +2454,30 @@ def tool_web_search(query: str) -> dict:
     return {"text": txt[:2000]}
 
 
-def tool_read_document(url: str) -> dict:
+def tool_read_document(url: str = "", data_b64: str = "", name: str = "") -> dict:
     """يقرا ملف (PDF / Word / Excel / نص / CSV) ويرجّع اللي فيه.
 
     Args:
-        url: لينك الملف في الغرفة.
+        url: لينك الملف في الغرفة (أو استخدم data_b64).
+        data_b64: محتوى الملف base64 لو جاي من مكان تاني.
+        name: اسم الملف (بيحدد نوعه).
 
     Returns:
         dict فيه النص وعدد الحروف.
     """
     t0 = time.time()
-    if not _host_ok(url):
-        raise RuntimeError("المصدر مش في القائمة المسموحة")
-    raw, ctype = _media_fetch(url)
-    name = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1].lower()
+    if data_b64:
+        import base64 as _b64
+        raw = _b64.b64decode(data_b64)
+        ctype = _mime_of(name)
+        name = (name or "file.txt").lower()
+    else:
+        if not _host_ok(url):
+            raise RuntimeError("المصدر مش في القائمة المسموحة")
+        raw, ctype = _media_fetch(url)
+        name = urllib.parse.urlparse(url).path.rsplit("/", 1)[-1].lower()
+        if not ctype or ctype == "application/octet-stream":
+            ctype = _mime_of(name)
     text = ""
     if name.endswith(".docx"):
         text = _docx_text(raw)
@@ -2489,7 +2512,7 @@ def tool_translate(text: str, to: str = "en") -> dict:
         dict فيه الترجمة.
     """
     t0 = time.time()
-    out = _generate(f"ترجم للنص ده ل{l}: «{text}» — رجّع الترجمة بس.",
+    out = _generate(f"ترجم للنص ده ل{to}: «{text}» — رجّع الترجمة بس.",
                     "إنت مترجم دقيق. مفيش شرح.", key=KEYS.take() or (KEYS.keys[0] if KEYS.keys else None))
     _tool_log("translate", t0, bool(out), f"to={to} chars={len(out or '')}")
     return {"text": (out or "").strip()}
