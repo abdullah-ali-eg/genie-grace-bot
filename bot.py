@@ -2602,19 +2602,24 @@ def tool_download_video(url: str, audio_only: bool = False) -> dict:
     return {"url": _save_out(data, f.name), "bytes": len(data)}
 
 
-def tool_pdf_text(url: str) -> dict:
+def tool_pdf_text(url: str = "", data_b64: str = "") -> dict:
     """يستخرج نص PDF محليًا على السيرفر (من غير أي API).
 
     Args:
-        url: لينك ملف PDF في الغرفة.
+        url: لينك ملف PDF في الغرفة (أو استخدم data_b64).
+        data_b64: محتوى الـPDF base64.
 
     Returns:
         dict فيه النص وعدد الصفحات.
     """
     t0 = time.time()
-    if not _host_ok(url):
-        raise RuntimeError("المصدر مش في القائمة المسموحة")
-    raw, _ct = _media_fetch(url)
+    if data_b64:
+        import base64 as _b64
+        raw = _b64.b64decode(data_b64)
+    else:
+        if not _host_ok(url):
+            raise RuntimeError("المصدر مش في القائمة المسموحة")
+        raw, _ct = _media_fetch(url)
     import io as _io
     from pypdf import PdfReader
     reader = PdfReader(_io.BytesIO(raw))
@@ -2677,9 +2682,10 @@ def tool_image_edit(url: str = "", data_b64: str = "", op: str = "resize",
             "width": img.width, "height": img.height}
 
 
-AGENT_TOOLS.extend([tool_download_video, tool_pdf_text, tool_image_edit])
+# yt-dlp مش متسجل: يوتيوب بيطلب كوكيز من IP السيرفر، فمش بنسلّمه كأداة شغالة.
+AGENT_TOOLS.extend([tool_pdf_text, tool_image_edit])
 TOOL_REGISTRY.update({t.__name__.replace("tool_", ""): t
-                      for t in (tool_download_video, tool_pdf_text, tool_image_edit)})
+                      for t in (tool_pdf_text, tool_image_edit)})
 
 
 def skills_scan():
