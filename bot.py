@@ -2572,6 +2572,116 @@ TOOL_REGISTRY = {t.__name__.replace("tool_", ""): t for t in AGENT_TOOLS}
 TOOL_REGISTRY["skills_scan"] = lambda: {"issues": skills_scan()}
 
 
+def tool_download_video(url: str, audio_only: bool = False) -> dict:
+    """ينزّل فيديو من لينك (يوتيوب/تيك توك/انستجرام) على السيرفر ويرجّع لينك الملف.
+
+    Args:
+        url: لينك الفيديو.
+        audio_only: نزّل الصوت بس (mp3).
+
+    Returns:
+        dict فيه لينك الملف وحجمه.
+    """
+    t0 = time.time()
+    out_dir = UPLOAD_DIR / f"dl_{os.urandom(3).hex()}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fmt = "bestaudio/best" if audio_only else "mp4/best"
+    cmd = ["yt-dlp", "-q", "--no-warnings", "-f", fmt, "-o", str(out_dir / "%(id)s.%(ext)s"), url]
+    if audio_only:
+        cmd = ["yt-dlp", "-q", "--no-warnings", "-x", "--audio-format", "mp3",
+               "-o", str(out_dir / "%(id)s.%(ext)s"), url]
+    r = subprocess.run(cmd, capture_output=True, timeout=180)
+    files = [p for p in out_dir.rglob("*") if p.is_file()]
+    if r.returncode != 0 or not files:
+        err = (r.stderr or b"").decode("utf-8", "ignore")[-300:]
+        _tool_log("download_video", t0, False, f"rc={r.returncode} err={err[:120]}")
+        raise RuntimeError(f"التنزيل فشل: {err[:200]}")
+    f = max(files, key=lambda p: p.stat().st_size)
+    data = f.read_bytes()
+    _tool_log("download_video", t0, True, f"bytes={len(data)}")
+    return {"url": _save_out(data, f.name), "bytes": len(data)}
+
+
+def tool_pdf_text(url: str) -> dict:
+    """يستخرج نص PDF محليًا على السيرفر (من غير أي API).
+
+    Args:
+        url: لينك ملف PDF في الغرفة.
+
+    Returns:
+        dict فيه النص وعدد الصفحات.
+    """
+    t0 = time.time()
+    if not _host_ok(url):
+        raise RuntimeError("المصدر مش في القائمة المسموحة")
+    raw, _ct = _media_fetch(url)
+    import io as _io
+    from pypdf import PdfReader
+    reader = PdfReader(_io.BytesIO(raw))
+    pages = []
+    for p in reader.pages[:60]:
+        try:
+            pages.append(p.extract_text() or "")
+        except Exception:
+            pages.append("")
+    text = "\n".join(pages).strip()
+    _tool_log("pdf_text", t0, bool(text), f"pages={len(reader.pages)} chars={len(text)}")
+    return {"text": text[:12000], "pages": len(reader.pages), "chars": len(text)}
+
+
+def tool_image_edit(url: str = "", data_b64: str = "", op: str = "resize",
+                    width: int = 1080, text: str = "") -> dict:
+    """تعديل صورة: resize / crop_square / watermark / upscale.
+
+    Args:
+        url: لينك الصورة في الغرفة (أو استخدم data_b64).
+        data_b64: الصورة base64.
+        op: resize | crop_square | watermark | upscale.
+        width: العرض المطلوب.
+        text: نص العلامة المائية (watermark).
+
+    Returns:
+        dict فيه لينك الصورة الجديدة وحجمها.
+    """
+    t0 = time.time()
+    import base64 as _b64
+    import io as _io
+    from PIL import Image, ImageDraw
+    if data_b64:
+        raw = _b64.b64decode(data_b64)
+    else:
+        if not _host_ok(url):
+            raise RuntimeError("المصدر مش في القائمة المسموحة")
+        raw, _ct = _media_fetch(url)
+    img = Image.open(_io.BytesIO(raw)).convert("RGB")
+    if op == "resize":
+        h = int(img.height * (int(width) / img.width))
+        img = img.resize((int(width), h), Image.LANCZOS)
+    elif op == "crop_square":
+        side = min(img.size)
+        left = (img.width - side) // 2
+        top = (img.height - side) // 2
+        img = img.crop((left, top, left + side, top + side))
+    elif op == "upscale":
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
+    elif op == "watermark":
+        d = ImageDraw.Draw(img)
+        d.text((20, img.height - 40), text or "Grace Travel", fill=(255, 255, 255))
+    else:
+        raise RuntimeError("عملية مش معروفة: " + str(op))
+    buf = _io.BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    data = buf.getvalue()
+    _tool_log("image_edit", t0, True, f"op={op} bytes={len(data)} size={img.width}x{img.height}")
+    return {"url": _save_out(data, "image.jpg"), "bytes": len(data),
+            "width": img.width, "height": img.height}
+
+
+AGENT_TOOLS.extend([tool_download_video, tool_pdf_text, tool_image_edit])
+TOOL_REGISTRY.update({t.__name__.replace("tool_", ""): t
+                      for t in (tool_download_video, tool_pdf_text, tool_image_edit)})
+
+
 def skills_scan():
     """فحص المهارات المثبتة: أوامر خطرة أو محاولات تنفيذ."""
     bad_md = re.compile(r"(curl\s+[^|]*\|\s*(ba)?sh|rm\s+-rf\s+/|sudo\s|chmod\s+\+x|"
