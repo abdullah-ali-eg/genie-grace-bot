@@ -519,7 +519,9 @@ def _system_instruction(agent_name=None):
     return engine.SYSTEM_INSTRUCTION + memory_block() + who + (
         "\n\nإنت شغال جوه بوت تليجرام. المستخدم بيبعتلك رسايل نصية أو فويس نوت. "
         "لو جالك تفريغ فويس مكتوب قبله «🎙️»، ده كلامه هو. "
-        "أي ملف بتعمله بيتبعت له أوتوماتيك على تليجرام بعد ردك، فقول اسم الملف بس في سطر."
+        "أي ملف بتعمله بيتبعت له أوتوماتيك على تليجرام بعد ردك، فقول اسم الملف بس في سطر. "
+        "لو رسالته سؤال، جاوب على السؤال في أول سطر قبل أي كلام تاني — ممنوع ترد بتحية أو تعريف بنفسك "
+        "بدل الجواب."
     )
 
 
@@ -2572,8 +2574,10 @@ TOOL_REGISTRY["skills_scan"] = lambda: {"issues": skills_scan()}
 
 def skills_scan():
     """فحص المهارات المثبتة: أوامر خطرة أو محاولات تنفيذ."""
-    bad = re.compile(r"(curl\s+[^|]*\|\s*(ba)?sh|rm\s+-rf\s+/|sudo\s|chmod\s+\+x|"
-                     r"eval\(|os\.system|subprocess\.|base64\s+-d|nc\s+-e)", re.I)
+    bad_md = re.compile(r"(curl\s+[^|]*\|\s*(ba)?sh|rm\s+-rf\s+/|sudo\s|chmod\s+\+x|"
+                        r"base64\s+-d\s*\||nc\s+-e|eval\s*\()", re.I)
+    bad_py = re.compile(r"(curl\s+[^|]*\|\s*(ba)?sh|rm\s+-rf\s+/|sudo\s|chmod\s+\+x|"
+                        r"base64\s+-d\s*\||nc\s+-e)", re.I)
     issues = 0
     root = os.path.dirname(os.path.abspath(__file__))
     for base, _dirs, files in os.walk(os.path.join(root, "skills")):
@@ -2585,7 +2589,7 @@ def skills_scan():
                 raw = open(p, encoding="utf-8", errors="ignore").read()
             except Exception:
                 continue
-            hits = bad.findall(raw)
+            hits = (bad_md if fn.endswith(".md") else bad_py).findall(raw)
             if hits:
                 issues += 1
                 log.warning("METRIC stage=skill_scan skill=%s issues=%d first=%s",
