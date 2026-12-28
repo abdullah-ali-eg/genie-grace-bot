@@ -2567,6 +2567,7 @@ AGENT_TOOLS = [tool_ffmpeg_edit, tool_tts_voice, tool_transcribe, tool_generate_
                tool_summarize, tool_kb_search, tool_facts_get]
 engine.TOOLS.extend(AGENT_TOOLS)
 TOOL_REGISTRY = {t.__name__.replace("tool_", ""): t for t in AGENT_TOOLS}
+TOOL_REGISTRY["skills_scan"] = lambda: {"issues": skills_scan()}
 
 
 def skills_scan():
