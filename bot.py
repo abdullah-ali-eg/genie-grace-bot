@@ -357,39 +357,156 @@ def _write_json(path, data):
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def load_memory():
-    return _read_json(MEM_FILE, {"facts": []})
+# ============================ الذاكرة الدائمة (بالاستبدال) ============================
+# كل معلومة ليها مفتاح (الموضوع). لو جاءت معلومة جديدة بنفس المفتاح، القديمة بتتقفل
+# (superseded) وبتخرج من اللي الموديل بيشوفه، لكنها بتفضل في الملف للتتبع.
+
+MEM_LOCK = threading.Lock()
 
 
-def remember(fact: str) -> dict:
-    """بيحفظ معلومة أو تفضيل عن عبدالله في الذاكرة الدائمة عشان تفضل بين الجلسات.
+def _mem_norm(s):
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
 
-    Args:
-        fact: المعلومة في سطر واحد واضح (مثال: بيحب الردود المختصرة، أو اسم شركته جريس ترافيل).
 
-    Returns:
-        dict فيه status و message.
-    """
-    fact = (fact or "").strip()
-    if not fact:
-        return {"status": "error", "message": "المعلومة فاضية."}
-    mem = load_memory()
-    facts = mem.get("facts", [])
-    if fact in facts:
-        return {"status": "ok", "message": "المعلومة دي محفوظة أصلاً."}
-    facts.append(fact)
-    mem["facts"] = facts[-200:]
-    _write_json(MEM_FILE, mem)
-    return {"status": "ok", "message": f"حفظت: {fact}", "count": len(mem["facts"])}
+def mem_all():
+    with MEM_LOCK:
+        d = _read_json(MEM_FILE, {"facts": []})
+    facts = d.get("facts") or []
+    # توافق مع النسخة القديمة (قايمة نصوص)
+    out = []
+    for i, f in enumerate(facts):
+        if isinstance(f, str):
+            out.append({"id": f"f{i}", "text": f, "key": "", "ts": 0, "superseded_by": ""})
+        else:
+            out.append(f)
+    return out
+
+
+def _mem_write(facts):
+    with MEM_LOCK:
+        _write_json(MEM_FILE, {"facts": facts[-400:]})
+
+
+def mem_active():
+    return [f for f in mem_all() if not f.get("superseded_by")]
+
+
+def mem_key_of(text):
+    """المفتاح = أول ٤ كلمات مفتاحية من غير حروف الجر — بيحدد موضوع المعلومة."""
+    words = re.findall(r"[\w\u0600-\u06FF]+", (text or "").lower())
+    stop = {"في", "على", "عن", "من", "إلى", "الى", "هو", "هي", "إن", "ان", "أن", "ال"}
+    keep = [w for w in words if w not in stop]
+    return " ".join(keep[:4])
+
+
+def mem_add(text, key=None, source="user"):
+    text = (text or "").strip()
+    if not text:
+        return None
+    facts = mem_all()
+    key = _mem_norm(key or mem_key_of(text))
+    new = {"id": os.urandom(3).hex(), "text": text, "key": key, "ts": time.time(),
+           "source": source, "superseded_by": ""}
+    replaced = []
+    for f in facts:
+        if f.get("superseded_by") or not key:
+            continue
+        if _mem_norm(f.get("key")) == key and _mem_norm(f.get("text")) != _mem_norm(text):
+            f["superseded_by"] = new["id"]
+            replaced.append(f["id"])
+    facts.append(new)
+    _mem_write(facts)
+    log.info("METRIC stage=mem_add id=%s key=%s supersedes=%s", new["id"], key[:40],
+             ",".join(replaced) or "-")
+    return {"fact": new, "superseded": replaced}
+
+
+def mem_search(q, limit=5):
+    q = _mem_norm(q)
+    words = [w for w in re.findall(r"[\w\u0600-\u06FF]+", q) if len(w) > 2]
+    scored = []
+    for f in mem_active():
+        t = _mem_norm(f.get("text"))
+        score = sum(1 for w in words if w in t)
+        if score:
+            scored.append((score, f))
+    scored.sort(key=lambda x: -x[0])
+    hits = [f for _, f in scored[:limit]]
+    log.info("METRIC stage=mem_hit q=%s n=%d", q[:40], len(hits))
+    return hits
+
+
+def mem_supersede(fact_id, new_text):
+    facts = mem_all()
+    target = next((f for f in facts if f["id"] == fact_id), None)
+    if not target:
+        return None
+    return mem_add(new_text, key=target.get("key") or mem_key_of(new_text), source="correction")
 
 
 def memory_block():
-    facts = load_memory().get("facts", [])
+    """اللي بيتحط في البرومبت: الحقائق السارية بس — القديمة المستبدلة مش بتظهر."""
+    facts = mem_active()
     if not facts:
         return ""
-    lines = "\n".join(f"- {f}" for f in facts[-60:])
-    return ("\n\nذاكرة دائمة عن عبدالله (اتعلمتها من كلامه قبل كده، استخدمها):\n" + lines + "\n")
+    lines = "\n".join(f"- {f['text']}" for f in facts[-60:])
+    return ("\n\nذاكرة دائمة عن عبدالله (اتعلمتها من كلامه قبل ده — استخدمها من غير ما تسأله تاني):\n"
+            + lines + "\n")
 
+
+def remember(fact: str) -> dict:
+    """بيحفظ معلومة أو تفضيل عن عبدالله في الذاكرة الدائمة، وبيستبدل القديم لو نفس الموضوع.
+
+    Args:
+        fact: المعلومة في سطر واحد واضح (مثال: سعر باقة الغوص ٥ أيام 120 دولار).
+
+    Returns:
+        dict فيه status و message و id.
+    """
+    res = mem_add(fact, source="agent")
+    if not res:
+        return {"status": "error", "message": "المعلومة فاضية."}
+    msg = f"حفظت: {fact}"
+    if res["superseded"]:
+        msg += f" (استبدلت {len(res['superseded'])} معلومة قديمة عن نفس الموضوع)"
+    return {"status": "ok", "message": msg, "id": res["fact"]["id"]}
+
+
+async def cmd_memory(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_allowed(uid):
+        await update.message.reply_text("البوت ده خاص. مش مسموح لك.")
+        return
+    args = ctx.args or []
+    if args and args[0] in ("del", "امسح") and len(args) > 1:
+        facts = mem_all()
+        hit = [f for f in facts if f["id"] == args[1] or args[1] in (f.get("text") or "")]
+        for f in hit:
+            f["superseded_by"] = "deleted"
+        _mem_write(facts)
+        await update.message.reply_text(f"مسحت {len(hit)} معلومة.")
+        return
+    facts = mem_active()
+    if not facts:
+        await update.message.reply_text("الذاكرة فاضية.")
+        return
+    lines = [f"• `{f['id']}` {f['text'][:90]}" for f in facts[-25:]]
+    await reply_long(update.message, "🧠 اللي فاكره عنك:\n" + "\n".join(lines))
+
+
+def _mem_capture(text):
+    """لو الرسالة فيها تصحيح أو معلومة عن نفسه، بنحفظها في الذاكرة."""
+    t = (text or "").strip()
+    m = re.search(r"(?:^|\s)(?:صحّح|صحح|صحّحلي|لأ|لا)\s*[::،]?\s*(.{8,200})", t)
+    if m:
+        return mem_add(m.group(1), source="correction")
+    m = re.search(r"(?:فاكر|افتكر|خلي بالك|خد بالك|سجل|احفظ)\s*[::،]?\s*(.{8,200})", t)
+    if m:
+        return mem_add(m.group(1), source="user")
+    m = re.search(r"^(?:أنا|انا)\s+(.{8,200})$", t)
+    if m:
+        return mem_add(m.group(1), source="user")
+    return None
 
 engine.TOOLS = list(engine.TOOLS) + [remember]
 
@@ -510,6 +627,11 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
     granted = engine.grant_from_user_text(text)
     if granted:
         await msg.reply_text(f"✅ موافقة اتسجلت: {granted[1]}\nبنفذ دلوقتي.")
+
+    _mem = await asyncio.to_thread(_mem_capture, text)
+    if _mem:
+        extra = f" (واستبدلت {len(_mem['superseded'])} معلومة قديمة)" if _mem.get("superseded") else ""
+        await msg.reply_text(f"🧠 سجلت: {_mem['fact']['text'][:120]}{extra}")
 
     if SCHED_WORDS.search(text):
         spec = await asyncio.to_thread(_parse_schedule, text)
@@ -2603,6 +2725,7 @@ def main():
     app.add_handler(CommandHandler("record", cmd_record))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("schedule", cmd_schedule))
+    app.add_handler(CommandHandler("memory", cmd_memory))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, on_voice))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.AUDIO, on_file))
