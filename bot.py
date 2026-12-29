@@ -766,6 +766,7 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("⚠️ مفيش مفتاح Gemini متظبط على السيرفر.")
         return
     voice = msg.voice or msg.audio or msg.video_note
+    ack = await msg.reply_text("🎙️ بسمع التسجيل…")
     tg_file = await ctx.bot.get_file(voice.file_id)
     raw = bytes(await tg_file.download_as_bytearray())
     mime = getattr(voice, "mime_type", None) or "audio/ogg"
@@ -776,7 +777,10 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         log.exception("transcribe failed")
         await reply_long(msg, "مش قادر أسمع التسجيل: " + engine._explain_error(e))
         return
-    await msg.reply_text(f"🎙️ سمعتك بتقول: {said}")
+    try:
+        await ack.edit_text(f"🎙️ سمعتك بتقول: {said[:3500]}")
+    except Exception:
+        await msg.reply_text(f"🎙️ سمعتك بتقول: {said}")
     if ROOM_SLUG and room.get(ROOM_SLUG):
         try:
             ext = "ogg" if "ogg" in (mime or "") else ("mp3" if "mpeg" in (mime or "") else "m4a")
@@ -824,6 +828,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("⚠️ مفيش مفتاح Gemini متظبط على السيرفر.")
         return
     photo = msg.photo[-1]
+    await msg.reply_text("🖼️ بص على الصورة…")
     tg_file = await ctx.bot.get_file(photo.file_id)
     raw = bytes(await tg_file.download_as_bytearray())
     caption = (msg.caption or "شوف الصورة دي وقوللي رأيك فيها ولو فيها حاجة محتاجة تنفيذ نفذها.").strip()
@@ -3196,7 +3201,13 @@ def main():
                          daemon=True).start()
         log.info("media tool worker: %s", _ma["name"])
 
-    app = Application.builder().token(TOKEN).updater(None).build()   # مفيش polling خالص — webhook بس
+    # مهلات تليجرام الافتراضية ٥ ثواني، وده بيخلي الإرسال يفشل بـTimed out على شبكة بطيئة.
+    # بنرفعها عشان الرد ما يضيعش.
+    from telegram.request import HTTPXRequest
+    _req = HTTPXRequest(connect_timeout=20, read_timeout=60, write_timeout=120,
+                        pool_timeout=30, connection_pool_size=8)
+    app = (Application.builder().token(TOKEN).updater(None)
+           .request(_req).get_updates_request(_req).build())   # مفيش polling خالص — webhook بس
     async def _on_error(update, ctx):
         log.warning("handler error: %s", str(ctx.error)[:200])
     app.add_error_handler(_on_error)
