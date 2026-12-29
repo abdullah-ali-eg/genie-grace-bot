@@ -3209,7 +3209,15 @@ def main():
     app = (Application.builder().token(TOKEN).updater(None)
            .request(_req).get_updates_request(_req).build())   # مفيش polling خالص — webhook بس
     async def _on_error(update, ctx):
-        log.warning("handler error: %s", str(ctx.error)[:200])
+        # بنسجل نوع الخطأ والرسالة اللي كانت بتتعالج عشان المرة الجاية نعرف بالظبط فين وقع
+        try:
+            _u = update.effective_message if update else None
+            _txt = ((_u.text or _u.caption or "")[:80] if _u else "")
+        except Exception:
+            _txt = ""
+        log.warning("handler error: %s: %s | update=%r", type(ctx.error).__name__,
+                    str(ctx.error)[:200], _txt)
+        log.warning("handler traceback", exc_info=ctx.error)
     app.add_error_handler(_on_error)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
