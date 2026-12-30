@@ -1124,6 +1124,16 @@ def start_health_server():
                     return self._send(200, '<meta charset="utf-8"><h3>الغرف</h3><ul>'
                                            + (items or "<li>مفيش غرف</li>") + "</ul>",
                                       "text/html; charset=utf-8")
+                if parts and parts[0] == "skills":
+                    cats = catalog_skills()
+                    groups = {}
+                    for c in cats:
+                        groups[c.get("group") or "عام"] = groups.get(c.get("group") or "عام", 0) + 1
+                    if len(parts) == 1:
+                        return self._json(200, {"count": len(cats), "groups": groups,
+                                                "names": [c["name"] for c in cats]})
+                    got = skill_lookup(parts[1])
+                    return self._json(200, got)
                 if parts and parts[0] == "kb":
                     if KB_TOKEN:
                         auth = (self.headers.get("Authorization") or "").strip()
