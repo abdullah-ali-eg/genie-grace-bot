@@ -92,10 +92,45 @@ def from_md(path, group="من الجرد"):
     return out
 
 
+STOP = {"أي","لما","من","في","على","مش","ولا","مع","إن","لو","ده","دي","اللي","بس","كل",
+        "قبل","بعد","غير","مين","إيه","عشان","لأن","بين","زي","حد","أكتر","مرة","طلب",
+        "محتاج","عايز","نفس","بس","كده","فيه","فيها","عليه","لها","بيها","اللي","وكذلك"}
+
+
+def keywords(text, n=8):
+    """كلمات مفتاحية من جملة «امتى تتشغل» عشان المطابقة."""
+    words = re.findall(r"[\w\u0600-\u06FF]{4,}", text or "")
+    out = []
+    for w in words:
+        for cand in (w, w[2:] if w.startswith("ال") and len(w) > 5 else w):
+            if cand in STOP or len(cand) < 4 or cand in out:
+                continue
+            out.append(cand)
+    return out[:n]
+
+
+def from_guide(path):
+    """دليل المهارات بصيغة {groups:[{label, items:[{name,trigger,steps,status,condition,source}]}]}."""
+    d = json.load(open(path, encoding="utf-8"))
+    out = []
+    for g in d.get("groups", []):
+        for it in g.get("items", []):
+            name = (it.get("name") or "").strip()
+            if not name:
+                continue
+            trig_text = it.get("trigger") or ""
+            out.append({"name": name, "group": g.get("label", ""),
+                        "desc": trig_text[:200], "trigger": keywords(trig_text) + keywords(name, 3),
+                        "steps": it.get("steps") or [], "status": it.get("status", ""),
+                        "condition": it.get("condition"), "source": it.get("source", "")})
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--extra", help="ملف جرد Markdown")
     ap.add_argument("--json", help="ملف جرد JSON")
+    ap.add_argument("--guide", help="دليل المهارات JSON بصيغة groups/items")
     ap.add_argument("--group", default="من الجرد")
     ap.add_argument("--out", default=os.path.join(ROOT, "skills", "catalog.json"))
     a = ap.parse_args()
@@ -103,6 +138,8 @@ def main():
     skills = from_skill_files()
     if a.extra:
         skills += from_md(a.extra, a.group)
+    if a.guide:
+        skills = from_guide(a.guide) + [x for x in skills if x["group"] not in ("مهام", "مونتاج وفيديو")]
     if a.json:
         data = json.load(open(a.json, encoding="utf-8"))
         rows = data if isinstance(data, list) else data.get("skills", [])
@@ -120,7 +157,9 @@ def main():
         seen.add(n)
         clean.append({"name": n, "group": s.get("group", ""), "desc": s.get("desc", "")[:240],
                       "trigger": [t for t in s.get("trigger", []) if t][:12],
-                      "steps": [x for x in s.get("steps", []) if x][:10]})
+                      "steps": [x for x in s.get("steps", []) if x][:10],
+                      "status": s.get("status", ""), "condition": s.get("condition"),
+                      "source": s.get("source", "")})
 
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     json.dump(clean, open(a.out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)

@@ -523,12 +523,37 @@ def skill_lookup(name: str) -> dict:
         dict فيه status و message (الخطوات).
     """
     key = (name or "").strip().lower()
-    for sk in skills_registry():
-        if sk["name"].strip().lower() == key or key in sk["name"].strip().lower():
-            return {"status": "ok", "name": sk["name"],
-                    "message": sk["body"][:2600]}
+    reg = skills_registry()
+    for sk in reg:                                   # ١) اسم حرفي
+        if sk["name"].strip().lower() == key:
+            return {"status": "ok", "name": sk["name"], "message": sk["body"][:2600]}
+    # ٢) مطابقة بالكلمات المفتاحية
+    exact, best, best_score = None, None, 0.0
+    for sk in reg:
+        score = 0.0
+        hit_exact = False
+        for w in sk["triggers"]:
+            wl = w.lower()
+            if wl and wl == key:
+                score += 3.0
+                hit_exact = True
+            elif wl and len(wl) > 3 and (wl in key or key in wl):
+                score += 1.0 + min(len(wl), 12) / 12.0
+        if hit_exact and exact is None:
+            exact = sk
+        if score > best_score:
+            best, best_score = sk, score
+    if exact is not None:
+        return {"status": "ok", "name": exact["name"], "message": exact["body"][:2600]}
+    if best and best_score >= 1.0:
+        return {"status": "ok", "name": best["name"], "message": best["body"][:2600]}
+    for sk in reg:                                   # ٣) الاسم جوه الكلام أو العكس
+        n = sk["name"].strip().lower()
+        if len(key) > 3 and (key in n or n in key):
+            return {"status": "ok", "name": sk["name"], "message": sk["body"][:2600]}
+    names = "، ".join(sk["name"] for sk in reg[:40])
     return {"status": "not_found",
-            "message": "مفيش مهارة بالاسم ده. الأسماء المتاحة في فهرس مهاراتك."}
+            "message": "مفيش مهارة بالاسم ده. أمثلة من الأسماء: " + names}
 
 
 engine.TOOLS = list(engine.TOOLS) + [skill_lookup]
@@ -542,7 +567,10 @@ def _system_instruction(agent_name=None):
         "لو جالك تفريغ فويس مكتوب قبله «🎙️»، ده كلامه هو. "
         "أي ملف بتعمله بيتبعت له أوتوماتيك على تليجرام بعد ردك، فقول اسم الملف بس في سطر. "
         "لو رسالته سؤال، جاوب على السؤال في أول سطر قبل أي كلام تاني — ممنوع ترد بتحية أو تعريف بنفسك "
-        "بدل الجواب."
+        "بدل الجواب. "
+        "قاعدة أعلى من أي قاعدة تانية: أول رسالة من عبدالله بتنفّذ فوراً. ممنوع ترد بتعريف بنفسك "
+        "أو «أبدأ بإيه يا فندم؟» أو أي تحية — ابدأ بالتنفيذ أو بالجواب على طول. "
+        "ولو الطلب في مجال مهارة من فهرس مهاراتك، نادي skill_lookup باسمها الأول وبعدين نفّذ خطواتها."
     )
 
 
@@ -2793,12 +2821,20 @@ def catalog_skills():
         steps = item.get("steps") or []
         if isinstance(steps, str):
             steps = [x.strip(" -•") for x in steps.splitlines() if x.strip()]
-        body = "## الخطوات\n" + "\n".join(f"{i+1}. {x}" for i, x in enumerate(steps))
+        status = (item.get("status") or "").strip()
+        head = ""
+        if item.get("desc"):
+            head += "امتى تتشغل: " + item["desc"] + "\n"
+        if status:
+            head += "الحالة: " + status + "\n"
+        if item.get("condition"):
+            head += "شرط التنفيذ: " + str(item["condition"]) + "\n"
+        body = head + "## الخطوات\n" + "\n".join(f"{i+1}. {x}" for i, x in enumerate(steps))
         if item.get("rules"):
             body += "\n\n## قواعد\n" + "\n".join(f"- {r}" for r in item["rules"])
-        out.append({"name": name, "dir": name, "group": item.get("group", ""),
+        out.append({"name": name, "dir": name, "catalog": True, "group": item.get("group", ""),
                     "description": item.get("desc") or item.get("description", ""),
-                    "triggers": trig, "body": body})
+                    "triggers": trig, "body": body, "status": status})
     return out
 
 
@@ -2809,12 +2845,24 @@ def catalog_block():
         return ""
     groups = {}
     for c in cats:
-        groups.setdefault(c["group"] or "عام", []).append(c["name"])
+        groups.setdefault(c["group"] or "عام", []).append(c)
+    def _mark(c):
+        st = (c.get("status") or "").strip()
+        if not st or st.startswith("شغالة"):
+            return c["name"]
+        if st.startswith("خلص"):
+            return c["name"] + " (خلصت — أسلوبها يتعاد)"
+        if st.startswith("لسه"):
+            return c["name"] + " (لسه ما اتجربتش)"
+        return c["name"] + " (متعطلة — بشرطها)"
+
     lines = []
-    for g, names in groups.items():
-        lines.append(f"- {g}: " + "، ".join(names))
-    return ("\n\nمهاراتك الجاهزة (" + str(len(cats)) + " مهارة). لما الطلب يخص واحدة منها، "
-            "نادي skill_lookup باسمها والتزم بخطواتها:\n" + "\n".join(lines) + "\n")
+    for g, items in groups.items():
+        lines.append(f"- {g}: " + "، ".join(_mark(c) for c in items))
+    return ("\n\nمهاراتك (" + str(len(cats)) + " مهارة، من دليل مهارات عبدالله). "
+            "قبل أي شغل تخصصي: نادي skill_lookup باسم أقرب مهارة والتزم بخطواتها بالترتيب. "
+            "المتعطلة متتنفذش قبل ما شرطها يتحقق، واللي خلصت أسلوبها يتعاد.\n"
+            + "\n".join(lines) + "\n")
 
 
 def _frontmatter(raw):
@@ -2871,16 +2919,29 @@ def match_skill(text):
         _SKILLS = skills_registry()
         log.info("skills loaded: %s", ", ".join(s["name"] for s in _SKILLS) or "none")
     t = re.sub(r"https?://\S+", " ", (text or "").lower())   # اللينكات مش كلام
-    best, best_score = None, 0.0
+    best, best_score, second = None, 0.0, 0.0
     for sk in _SKILLS:
+        if sk.get("catalog"):
+            continue          # مهارات الفهرس بيختارها الموديل من الفهرس، مش بمطابقة كلمات
         score = 0.0
         for w in sk["triggers"]:
             wl = w.lower()
             if wl and wl in t:
                 score += 1.0 + min(len(wl), 12) / 12.0        # الكلمة الأطول توزن أكتر
+        # اسم المهارة نفسه لو ظهر في الطلب = إشارة قوية
+        for tok in re.split(r"[\s،:()\-]+", sk["name"].lower()):
+            if len(tok) > 3 and tok in t:
+                score += 2.5
         if score > best_score:
+            second = best_score
             best, best_score = sk, score
-    return best if best_score >= 1.0 else None
+        elif score > second:
+            second = score
+    if best_score < 1.0:
+        return None
+    if second and best_score < second * 1.4:
+        return None          # مطابقة مش واضحة → الموديل يختار من الفهرس بنفسه
+    return best
 
 
 def skill_block(text, limit=2600):
@@ -2892,7 +2953,9 @@ def skill_block(text, limit=2600):
              sum(1 for w in sk["triggers"] if w.lower() in (text or "").lower()))
     return ("\n\n[مهارة محمّلة: " + sk["name"] + "]\n" + sk["body"][:limit] +
             "\n[نهاية المهارة]\nاتبع خطوات المهارة دي بالترتيب، وقول في الآخر إيه اللي اتعمل "
-            "بالأرقام (حجم الملف، المدة، أو المصدر).\n")
+            "بالأرقام (حجم الملف، المدة، أو المصدر). "
+            "قواعد المهارة أعلى من أسلوبك الافتراضي: لو حددت لغة أو شكل أو ممنوعات، نفّذها حرفياً "
+            "حتى لو خالفت عربيتك أو أسلوبك المعتاد.\n")
 
 
 MEDIA_RE = re.compile(r"https?://\S+/files?/[A-Za-z0-9_\-]+/\S+")
