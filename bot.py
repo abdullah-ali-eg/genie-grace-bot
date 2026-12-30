@@ -513,10 +513,31 @@ def _mem_capture(text):
 engine.TOOLS = list(engine.TOOLS) + [remember]
 
 
+def skill_lookup(name: str) -> dict:
+    """بيرجع خطوات مهارة من مهاراتك بالاسم. استخدمها قبل أي شغل تخصصي.
+
+    Args:
+        name: اسم المهارة زي ما هو في فهرس مهاراتك.
+
+    Returns:
+        dict فيه status و message (الخطوات).
+    """
+    key = (name or "").strip().lower()
+    for sk in skills_registry():
+        if sk["name"].strip().lower() == key or key in sk["name"].strip().lower():
+            return {"status": "ok", "name": sk["name"],
+                    "message": sk["body"][:2600]}
+    return {"status": "not_found",
+            "message": "مفيش مهارة بالاسم ده. الأسماء المتاحة في فهرس مهاراتك."}
+
+
+engine.TOOLS = list(engine.TOOLS) + [skill_lookup]
+
+
 def _system_instruction(agent_name=None):
     who = (f"\n\nإسمك في الغرفة «{agent_name}» وإنت اللي بترد دلوقتي — عرّف نفسك بالاسم ده "
            "لو حد سألك إنت مين، ومتقولش إنك بوت أو موديل." if agent_name else "")
-    return engine.SYSTEM_INSTRUCTION + memory_block() + who + (
+    return engine.SYSTEM_INSTRUCTION + memory_block() + catalog_block() + who + (
         "\n\nإنت شغال جوه بوت تليجرام. المستخدم بيبعتلك رسايل نصية أو فويس نوت. "
         "لو جالك تفريغ فويس مكتوب قبله «🎙️»، ده كلامه هو. "
         "أي ملف بتعمله بيتبعت له أوتوماتيك على تليجرام بعد ردك، فقول اسم الملف بس في سطر. "
@@ -2751,6 +2772,49 @@ def _editing_guide(text):
 
 
 JOBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "jobs")
+CATALOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills", "catalog.json")
+
+
+def catalog_skills():
+    """فهرس المهارات الكبير (اسم + trigger + خطوات) اللي بيتحمل من skills/catalog.json."""
+    try:
+        with open(CATALOG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return []
+    out = []
+    for item in (data if isinstance(data, list) else data.get("skills", [])):
+        name = (item.get("name") or "").strip()
+        if not name:
+            continue
+        trig = item.get("trigger") or item.get("triggers") or []
+        if isinstance(trig, str):
+            trig = [t.strip() for t in re.split(r"[,،]", trig) if t.strip()]
+        steps = item.get("steps") or []
+        if isinstance(steps, str):
+            steps = [x.strip(" -•") for x in steps.splitlines() if x.strip()]
+        body = "## الخطوات\n" + "\n".join(f"{i+1}. {x}" for i, x in enumerate(steps))
+        if item.get("rules"):
+            body += "\n\n## قواعد\n" + "\n".join(f"- {r}" for r in item["rules"])
+        out.append({"name": name, "dir": name, "group": item.get("group", ""),
+                    "description": item.get("desc") or item.get("description", ""),
+                    "triggers": trig, "body": body})
+    return out
+
+
+def catalog_block():
+    """فهرس مختصر (أسماء بس) بيتحط في تعليمات النظام — عشان البوت يعرف إيه اللي عنده."""
+    cats = catalog_skills()
+    if not cats:
+        return ""
+    groups = {}
+    for c in cats:
+        groups.setdefault(c["group"] or "عام", []).append(c["name"])
+    lines = []
+    for g, names in groups.items():
+        lines.append(f"- {g}: " + "، ".join(names))
+    return ("\n\nمهاراتك الجاهزة (" + str(len(cats)) + " مهارة). لما الطلب يخص واحدة منها، "
+            "نادي skill_lookup باسمها والتزم بخطواتها:\n" + "\n".join(lines) + "\n")
 
 
 def _frontmatter(raw):
@@ -2790,6 +2854,10 @@ def skills_registry():
         reg.append({"name": meta.get("name") or name, "dir": name,
                     "description": meta.get("description", ""), "triggers": trig,
                     "body": body})
+    known = {r["name"] for r in reg}
+    for c in catalog_skills():
+        if c["name"] not in known:
+            reg.append(c)
     return reg
 
 
