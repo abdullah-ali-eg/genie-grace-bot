@@ -559,6 +559,43 @@ def skill_lookup(name: str) -> dict:
 engine.TOOLS = list(engine.TOOLS) + [skill_lookup]
 
 
+AR_RE = re.compile(r"[\u0600-\u06FF]")
+CAPTION_RE = re.compile(r"(كابشن|caption|هاشتاج|وصف البوست)", re.I)
+POLISH_RE = re.compile(r"(بولند|بولندا|تشيك|تشيكي|polish|czech)", re.I)
+
+
+def _caption_needs_english(text, answer):
+    """كابشن جرايس العضوي لازم إنجليزي — بنكشف لو الموديل كتبه عربي."""
+    if not CAPTION_RE.search(text or "") or POLISH_RE.search(text or ""):
+        return False
+    ans = answer or ""
+    letters = re.findall(r"[A-Za-z\u0600-\u06FF]", ans)
+    if len(letters) < 40:
+        return False
+    return len(AR_RE.findall(ans)) / max(len(letters), 1) > 0.25
+
+
+def _enforce_caption_language(uid, text, answer):
+    """لو الكابشن طلع عربي، بنطلب إعادة بالإنجليزي قبل ما يتبعت لعبدالله."""
+    if not _caption_needs_english(text, answer):
+        return answer
+    try:
+        chat = get_chat(uid)
+        r = chat.send_message(
+            "قاعدة المهارة: كابشن جرايس العضوي بالإنجليزي، واللي كتبته فيه عربي. "
+            "أعد كتابة الكابشن كله بالإنجليزي بنفس الشكل: نسخة قصيرة، متوسطة، وطويلة، وبعدهم "
+            "الهاشتاجات. ممنوع أي كلمة عربية جوه الكابشن. اكتب الكابشن بس من غير شرح.")
+        new = (r.text or "").strip()
+        letters = re.findall(r"[A-Za-z\u0600-\u06FF]", new)
+        if len(letters) > 40 and len(AR_RE.findall(new)) / max(len(letters), 1) < 0.15:
+            log.info("METRIC stage=caption_lang_fix ok=1 chars=%d", len(new))
+            return new
+        log.warning("caption language retry still arabic (%d/%d)", len(AR_RE.findall(new)), len(letters))
+    except Exception as e:
+        log.warning("caption language fix failed: %s", str(e)[:150])
+    return answer
+
+
 def _system_instruction(agent_name=None):
     who = (f"\n\nإسمك في الغرفة «{agent_name}» وإنت اللي بترد دلوقتي — عرّف نفسك بالاسم ده "
            "لو حد سألك إنت مين، ومتقولش إنك بوت أو موديل." if agent_name else "")
@@ -732,6 +769,7 @@ async def run_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE, text: str):
         reset_chat(uid)
         await ack.edit_text(engine._explain_error(e)[:3800])
         return
+    answer = await asyncio.to_thread(_enforce_caption_language, uid, text, answer)
     log.info("reply in %.1fs (%s chars)", time.time() - t0, len(answer or ""))
     log.info("answer %s: %s", who, (answer or "")[:120].replace("\n", " "))
 
